@@ -26,16 +26,18 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use amplify::confined::{self, Confined};
-use strict_encoding::{ErrorKind, ReadRaw, WriteRaw};
 use strict_files::{
-    Bytes32, DecodeError, DeserializeError, FramedLoadError, HeaderNameError, HeaderNameField,
-    IoError, MaxLen, STRICT_FILE_HEADER_LEN, STRICT_FILE_MAGIC, STRICT_FILE_NAME_LEN,
-    SerializeError, SerializedBytes, StrictDecode, StrictDeserialize, StrictEncode,
-    StrictFileHeader, StrictFileLoad, StrictFileMeta, StrictFileSave, StrictFileSpec,
-    StrictFramedLoad, StrictFramedSave, StrictMaxLen, StrictSerialize, strict_inspect_file,
-    strict_load, strict_load_framed, strict_load_framed_any, strict_save, strict_save_framed,
-    strict_save_framed_new, strict_save_framed_to, strict_save_new, strict_save_to,
-    strict_verify_file,
+    Bytes32, DecodeError, DeserializeError, ErrorKind, FramedLoadError, HeaderNameError,
+    HeaderNameField, IoError, MaxLen, ReadRaw, STRICT_FILE_HEADER_LEN, STRICT_FILE_MAGIC,
+    STRICT_FILE_NAME_LEN, SerializeError, SerializedBytes, StrictDecode, StrictDeserialize,
+    StrictEncode, StrictFileHeader, StrictFileLoad, StrictFileMeta, StrictFileSave, StrictFileSpec,
+    StrictFramedLoad, StrictFramedSave, StrictMaxLen, StrictSerialize, WriteRaw,
+    strict_deserialize_framed, strict_deserialize_framed_any, strict_framed_len,
+    strict_from_framed_slice, strict_from_framed_slice_any, strict_inspect_file,
+    strict_inspect_framed, strict_load, strict_load_framed, strict_load_framed_any, strict_save,
+    strict_save_framed, strict_save_framed_new, strict_save_framed_to, strict_save_new,
+    strict_save_to, strict_serialize_framed_to_slice, strict_to_framed_vec, strict_verify_file,
+    strict_verify_framed,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -112,13 +114,13 @@ fn trait_level_bound_roundtrip_and_atomic_overwrite_safety() {
     let path = dir.path().join("blob.bin");
 
     let original = Blob(Confined::try_from(vec![0x11u8; 512]).unwrap());
-    original.strict_save(&path).unwrap();
+    assert_eq!(original.strict_save(&path).unwrap(), 514);
     let loaded = Blob::strict_load(&path).unwrap();
     assert_eq!(loaded, original);
 
     // Compatibility aliases behave identically without turbofish
     let updated = Blob(Confined::try_from(vec![0x22u8; 256]).unwrap());
-    updated.strict_serialize_to_file(&path).unwrap();
+    assert_eq!(updated.strict_serialize_to_file(&path).unwrap(), 258);
     assert_eq!(Blob::strict_deserialize_from_file(&path).unwrap(), updated);
 
     // Trait-level MaxLen (64 < 258 bytes) leaves existing file intact and cleans up temp files
@@ -165,7 +167,7 @@ fn strict_save_new_enforces_exclusivity_and_confinement_cleanup() {
         id: 0x0102_0304,
         tag: 7,
     };
-    pkt.strict_save_new(&path).unwrap();
+    assert_eq!(pkt.strict_save_new(&path).unwrap(), 5);
     assert_eq!(SmallPacket::strict_load(&path).unwrap(), pkt);
 
     // Attempting strict_save_new over an existing file fails with AlreadyExists and preserves data
@@ -344,7 +346,7 @@ fn invalid_paths_long_filenames_and_separate_save_load_impls() {
     let raw_pkt: SerializedBytes<SmallPacket> = pkt.to_strict_serialized().unwrap();
     assert_eq!(raw_pkt.len(), 5);
     let prim_path = dir.path().join("prim.bin");
-    strict_save::<_, 4>(&[9u8, 8, 7, 6], &prim_path).unwrap();
+    assert_eq!(strict_save::<_, 4>(&[9u8, 8, 7, 6], &prim_path).unwrap(), 4);
     assert_eq!(strict_load::<[u8; 4], 4>(&prim_path).unwrap(), [9, 8, 7, 6]);
 }
 
@@ -398,7 +400,7 @@ fn strict_save_to_and_serialize_to_path_overwrite_modes() {
     let v2 = SmallPacket { id: 200, tag: 2 };
 
     // overwrite = false creates a new file exclusively
-    v1.strict_save_to(&path, false).unwrap();
+    assert_eq!(v1.strict_save_to(&path, false).unwrap(), 5);
     assert_eq!(SmallPacket::strict_load(&path).unwrap(), v1);
 
     // overwrite = false on existing file fails with AlreadyExists and preserves original content
@@ -410,12 +412,15 @@ fn strict_save_to_and_serialize_to_path_overwrite_modes() {
     dir.assert_no_temp_files();
 
     // overwrite = true replaces existing file atomically
-    v2.strict_serialize_to_path(&path, true).unwrap();
+    assert_eq!(v2.strict_serialize_to_path(&path, true).unwrap(), 5);
     assert_eq!(SmallPacket::strict_load(&path).unwrap(), v2);
 
     // Standalone strict_save_to honors both modes and preserves file on confinement failure
     let standalone_path = dir.path().join("standalone_mode.bin");
-    strict_save_to::<_, 5>(&v1, &standalone_path, false).unwrap();
+    assert_eq!(
+        strict_save_to::<_, 5>(&v1, &standalone_path, false).unwrap(),
+        5
+    );
     match strict_save_to::<_, 5>(&v2, &standalone_path, false) {
         Err(SerializeError::Io(err)) => assert_eq!(err.kind(), ErrorKind::AlreadyExists),
         other => panic!("expected AlreadyExists, got {other:?}"),
@@ -542,6 +547,16 @@ fn header_wire_layout_and_name_validation() {
     assert_eq!(serialized.as_slice(), &bytes[..]);
     let decoded = StrictFileHeader::from_strict_serialized(serialized).unwrap();
     assert_eq!(decoded, hdr);
+    let mut hdr_slice = [0u8; STRICT_FILE_HEADER_LEN];
+    assert_eq!(
+        hdr.strict_serialize_to_slice(&mut hdr_slice).unwrap(),
+        STRICT_FILE_HEADER_LEN
+    );
+    assert_eq!(hdr_slice, bytes);
+    assert_eq!(
+        StrictFileHeader::from_strict_serialized_slice(&hdr_slice).unwrap(),
+        hdr
+    );
     assert_eq!(StrictFileHeader::from_bytes(&bytes), hdr);
 }
 
@@ -784,4 +799,335 @@ fn framed_corruption_magic_confinement_and_standalone_errors() {
         )))
     ));
     dir.assert_no_temp_files();
+}
+
+#[test]
+fn framed_slice_vec_and_stream_roundtrip_and_error_parity() {
+    let dir = TestDir::new("framed_memory");
+    let path = dir.path().join("ledger.se");
+
+    let state = LedgerState {
+        epoch: 2026,
+        active: true,
+        digest: [0x12, 0x34, 0x56, 0x78],
+    };
+
+    assert_eq!(state.strict_framed_len().unwrap(), 128 + 13);
+    assert_eq!(strict_framed_len::<_, 64>(&state).unwrap(), 141);
+
+    let disk_hdr = state.strict_save_framed(&path).unwrap();
+    let disk_bytes = fs::read(&path).unwrap();
+
+    // Zero-allocation slice framing matches on-disk bytes byte-for-byte
+    let mut stack_buf = [0u8; 256];
+    let (slice_hdr, written) = state
+        .strict_serialize_framed_to_slice(&mut stack_buf)
+        .unwrap();
+    assert_eq!(written, 141);
+    assert_eq!(slice_hdr, disk_hdr);
+    assert_eq!(&stack_buf[..written], disk_bytes.as_slice());
+
+    // Pre-sized Vec framing matches on-disk bytes
+    let (vec_hdr, framed_vec) = state.to_strict_framed_vec().unwrap();
+    assert_eq!(vec_hdr, disk_hdr);
+    assert_eq!(framed_vec, disk_bytes);
+
+    let spec = LedgerState::strict_file_spec();
+    let (standalone_hdr, standalone_vec) = strict_to_framed_vec::<_, 64>(&state, &spec).unwrap();
+    assert_eq!(standalone_hdr, disk_hdr);
+    assert_eq!(standalone_vec, disk_bytes);
+    let mut exact_buf = [0u8; 141];
+    assert_eq!(
+        strict_serialize_framed_to_slice::<_, 64>(&state, &spec, &mut exact_buf).unwrap(),
+        (disk_hdr, 141)
+    );
+    assert_eq!(&exact_buf[..], disk_bytes.as_slice());
+
+    // Undersized buffers (< 128 and >= 128) report WriteZero, while MaxLen violations take
+    // precedence as SerializeError::Confinement regardless of caller buffer length
+    let mut too_short_hdr = [0u8; 64];
+    match state.strict_serialize_framed_to_slice(&mut too_short_hdr) {
+        Err(SerializeError::Io(err)) => assert_eq!(err.kind(), ErrorKind::WriteZero),
+        other => panic!("expected WriteZero, got {other:?}"),
+    }
+    let mut too_short_payload = [0u8; 135];
+    match state.strict_serialize_framed_to_slice(&mut too_short_payload) {
+        Err(SerializeError::Io(err)) => assert_eq!(err.kind(), ErrorKind::WriteZero),
+        other => panic!("expected WriteZero, got {other:?}"),
+    }
+    let oversize_tight = TightBlob(Confined::try_from(vec![0x77u8; 128]).unwrap());
+    assert!(matches!(
+        strict_framed_len::<_, 64>(&oversize_tight),
+        Err(SerializeError::Confinement(confined::Error::Oversize {
+            max_len: 64,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        strict_serialize_framed_to_slice::<_, 64>(
+            &oversize_tight,
+            &StrictFileSpec::untyped(),
+            &mut [0u8; 8],
+        ),
+        Err(SerializeError::Confinement(confined::Error::Oversize {
+            max_len: 64,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        strict_serialize_framed_to_slice::<_, 64>(
+            &oversize_tight,
+            &StrictFileSpec::untyped(),
+            &mut [0u8; 130],
+        ),
+        Err(SerializeError::Confinement(confined::Error::Oversize {
+            max_len: 64,
+            ..
+        }))
+    ));
+
+    // Slice and stream inspect, verify, and decode APIs roundtrip identically
+    assert_eq!(
+        strict_inspect_framed(framed_vec.as_slice()).unwrap(),
+        disk_hdr
+    );
+    assert_eq!(
+        strict_verify_framed::<64>(framed_vec.as_slice()).unwrap(),
+        disk_hdr
+    );
+    assert_eq!(
+        LedgerState::from_strict_framed_slice(&framed_vec).unwrap(),
+        state
+    );
+    assert_eq!(
+        LedgerState::from_strict_framed_slice_with_header(&framed_vec).unwrap(),
+        (disk_hdr, state.clone())
+    );
+    assert_eq!(
+        strict_from_framed_slice::<LedgerState, 64>(&spec, &framed_vec).unwrap(),
+        (disk_hdr, state.clone())
+    );
+    assert_eq!(
+        strict_from_framed_slice_any::<LedgerState, 128>(&framed_vec).unwrap(),
+        (disk_hdr, state.clone())
+    );
+    assert_eq!(
+        LedgerState::strict_deserialize_framed(framed_vec.as_slice()).unwrap(),
+        state
+    );
+    assert_eq!(
+        strict_deserialize_framed::<LedgerState, 64>(&spec, framed_vec.as_slice()).unwrap(),
+        (disk_hdr, state.clone())
+    );
+    assert_eq!(
+        strict_deserialize_framed_any::<LedgerState, 128>(framed_vec.as_slice()).unwrap(),
+        (disk_hdr, state.clone())
+    );
+
+    // Interrupted stream reads retry cleanly during both normal decode and corruption drain
+    struct InterruptedChunks<'a> {
+        data: &'a [u8],
+        flip: bool,
+    }
+    impl std::io::Read for InterruptedChunks<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.flip = !self.flip;
+            if self.flip {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            if self.data.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            let step = buf.len().min(3).min(self.data.len());
+            buf[..step].copy_from_slice(&self.data[..step]);
+            self.data = &self.data[step..];
+            Ok(step)
+        }
+    }
+
+    assert_eq!(
+        LedgerState::strict_deserialize_framed_with_header(InterruptedChunks {
+            data: &framed_vec,
+            flip: false,
+        })
+        .unwrap(),
+        (disk_hdr, state)
+    );
+    assert_eq!(
+        strict_verify_framed::<64>(InterruptedChunks {
+            data: &framed_vec,
+            flip: false,
+        })
+        .unwrap(),
+        disk_hdr
+    );
+
+    // Slice vs stream error parity on corrupt bool, oversize payload, and early-decode oversize
+    let mut bad_bool = framed_vec.clone();
+    bad_bool[136] = 7;
+    assert!(matches!(
+        LedgerState::from_strict_framed_slice(&bad_bool),
+        Err(FramedLoadError::ChecksumMismatch { .. })
+    ));
+    assert!(matches!(
+        LedgerState::strict_deserialize_framed(InterruptedChunks {
+            data: &bad_bool,
+            flip: false,
+        }),
+        Err(FramedLoadError::ChecksumMismatch { .. })
+    ));
+
+    let raw8_spec = StrictFileSpec::named("Raw", "Bytes8");
+    let (_, mut raw8_framed) = strict_to_framed_vec::<_, 8>(&[1u8; 8], &raw8_spec).unwrap();
+    assert_eq!(
+        strict_from_framed_slice::<[u8; 4], 16>(&raw8_spec, &raw8_framed),
+        Err(FramedLoadError::Deserialize(
+            DeserializeError::DataNotEntirelyConsumed
+        ))
+    );
+    // Append past header.max_len (8): even when [u8; 4] finishes at byte 4, drain_to_eof and slice
+    // check both enforce Confinement(Oversize { max_len: 8 })
+    raw8_framed.extend_from_slice(&[0xBB; 8]);
+    assert!(matches!(
+        strict_from_framed_slice::<[u8; 4], 16>(&raw8_spec, &raw8_framed),
+        Err(FramedLoadError::Deserialize(DeserializeError::Decode(
+            DecodeError::Confinement(confined::Error::Oversize { max_len: 8, .. })
+        )))
+    ));
+    assert!(matches!(
+        strict_deserialize_framed::<[u8; 4], 16>(&raw8_spec, raw8_framed.as_slice()),
+        Err(FramedLoadError::Deserialize(DeserializeError::Decode(
+            DecodeError::Confinement(confined::Error::Oversize { max_len: 8, .. })
+        )))
+    ));
+}
+
+#[cfg(feature = "heapless")]
+#[test]
+fn heapless_confined_collections_file_and_framed_roundtrip() {
+    use strict_files::heapless;
+
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    #[derive(StrictEncode, StrictDecode, StrictSerialize, StrictDeserialize)]
+    #[strict_type(max_len = 64)]
+    struct EmbeddedConfig {
+        ports: Confined<heapless::Vec<u16, 8>, 1, 8>,
+        label: Confined<heapless::String<32>, 1, 24>,
+    }
+
+    impl StrictFileMeta for EmbeddedConfig {
+        const LIB_NAME: &'static str = "Embedded";
+        const TYPE_NAME: &'static str = "EmbeddedConfig";
+    }
+
+    let dir = TestDir::new("heapless");
+    let raw_path = dir.path().join("embedded.bin");
+    let framed_path = dir.path().join("embedded.se");
+
+    let mut ports = heapless::Vec::<u16, 8>::new();
+    ports.push(443).unwrap();
+    ports.push(8443).unwrap();
+    let mut label = heapless::String::<32>::new();
+    label.push_str("node-alpha").unwrap();
+
+    let cfg = EmbeddedConfig {
+        ports: Confined::try_from(ports).unwrap(),
+        label: Confined::try_from(label).unwrap(),
+    };
+
+    let expected_len = cfg.strict_serialized_len().unwrap();
+    assert_eq!(cfg.strict_save(&raw_path).unwrap(), expected_len);
+    assert_eq!(EmbeddedConfig::strict_load(&raw_path).unwrap(), cfg);
+
+    let hdr = cfg.strict_save_framed(&framed_path).unwrap();
+    assert_eq!(
+        EmbeddedConfig::strict_load_framed(&framed_path).unwrap(),
+        cfg
+    );
+
+    let mut stack = [0u8; 256];
+    let (slice_hdr, n) = cfg.strict_serialize_framed_to_slice(&mut stack).unwrap();
+    assert_eq!(slice_hdr, hdr);
+    assert_eq!(n, STRICT_FILE_HEADER_LEN + expected_len);
+    assert_eq!(
+        EmbeddedConfig::from_strict_framed_slice(&stack[..n]).unwrap(),
+        cfg
+    );
+    dir.assert_no_temp_files();
+}
+
+#[test]
+fn deterministic_prng_fuzz_framed_slice_and_stream_invariants() {
+    fn assert_framed_equiv<T: PartialEq + core::fmt::Debug>(
+        lhs: &Result<(StrictFileHeader, T), FramedLoadError>,
+        rhs: &Result<(StrictFileHeader, T), FramedLoadError>,
+    ) {
+        match (lhs, rhs) {
+            (
+                Err(FramedLoadError::Deserialize(DeserializeError::Decode(DecodeError::Io(a)))),
+                Err(FramedLoadError::Deserialize(DeserializeError::Decode(DecodeError::Io(b)))),
+            ) => assert_eq!(a.kind(), b.kind()),
+            _ => assert_eq!(lhs, rhs),
+        }
+    }
+
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let spec = LedgerState::strict_file_spec();
+    let base = LedgerState {
+        epoch: 0x0102_0304_0506_0708,
+        active: false,
+        digest: [0xA1, 0xB2, 0xC3, 0xD4],
+    };
+    let (base_hdr, base_framed) = base.to_strict_framed_vec().unwrap();
+
+    for iter in 0..1024usize {
+        let len = (next_u64() as usize) % 220;
+        let mut buf = vec![0u8; len];
+        for chunk in buf.chunks_mut(8) {
+            let bytes = next_u64().to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+
+        // Arbitrary random buffers must never panic and slice/stream framed loaders must agree
+        let _ = strict_inspect_framed(buf.as_slice());
+        let _ = strict_verify_framed::<64>(buf.as_slice());
+        assert_framed_equiv(
+            &LedgerState::from_strict_framed_slice_with_header(&buf),
+            &LedgerState::strict_deserialize_framed_with_header(buf.as_slice()),
+        );
+
+        // Single-bit and truncation mutations of a valid framed buffer must never decode as Ok
+        let mut mutated = base_framed.clone();
+        if iter % 4 == 0 {
+            let trunc = iter % mutated.len();
+            mutated.truncate(trunc);
+        } else {
+            let pos = (next_u64() as usize) % mutated.len();
+            let bit = 1u8 << ((next_u64() as u32) & 7);
+            mutated[pos] ^= bit;
+        }
+        let slice_res = strict_from_framed_slice::<LedgerState, 64>(&spec, &mutated);
+        let stream_res = strict_deserialize_framed::<LedgerState, 64>(&spec, mutated.as_slice());
+        assert!(
+            slice_res.is_err(),
+            "mutated frame unexpectedly succeeded on iteration {iter}"
+        );
+        assert!(
+            stream_res.is_err(),
+            "mutated stream unexpectedly succeeded on iteration {iter}"
+        );
+        assert_framed_equiv(&slice_res, &stream_res);
+    }
+
+    assert_eq!(
+        LedgerState::from_strict_framed_slice_with_header(&base_framed).unwrap(),
+        (base_hdr, base)
+    );
 }

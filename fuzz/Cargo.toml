@@ -1,0 +1,30 @@
+[package]
+name = "strict_files_fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+amplify = { version = "5.0.0-beta.5", default-features = false, features = ["std", "derive", "ascii", "hex", "heapless"] }
+strict_files = { path = "..", features = ["all"] }
+
+[[bin]]
+name = "fuzz_framed_codecs"
+path = "fuzz_targets/fuzz_framed_codecs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_header_names"
+path = "fuzz_targets/fuzz_header_names.rs"
+test = false
+doc = false
+bench = false

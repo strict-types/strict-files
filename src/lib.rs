@@ -47,10 +47,14 @@
 //!   types implementing [`StrictEncode`] / [`StrictDecode`].
 //! - [`StrictFileHeader`], [`StrictFileSpec`], [`StrictFileMeta`], [`StrictFramedSave`], and
 //!   [`StrictFramedLoad`]: fixed 128-byte header framing with 4-byte magic (`"SE\0\0"`), `max_len`,
-//!   26-byte library and type names, 32-byte `SemId`, and full-file SHA-256 integrity verification,
-//!   accompanied by standalone [`strict_save_framed`], [`strict_save_framed_new`],
-//!   [`strict_save_framed_to`], [`strict_load_framed`], [`strict_load_framed_any`],
-//!   [`strict_inspect_file`], and [`strict_verify_file`].
+//!   26-byte library and type names, 32-byte `SemId`, and full-file SHA-256 integrity verification
+//!   for files, in-memory byte slices/buffers, and streams, accompanied by standalone
+//!   [`strict_save_framed`], [`strict_save_framed_new`], [`strict_save_framed_to`],
+//!   [`strict_framed_len`], [`strict_serialize_framed_to_slice`], [`strict_to_framed_vec`],
+//!   [`strict_load_framed`], [`strict_load_framed_any`], [`strict_from_framed_slice`],
+//!   [`strict_from_framed_slice_any`], [`strict_deserialize_framed`],
+//!   [`strict_deserialize_framed_any`], [`strict_inspect_file`], [`strict_inspect_framed`],
+//!   [`strict_verify_file`], and [`strict_verify_framed`].
 //!
 //! # Examples
 //!
@@ -132,22 +136,27 @@ mod header;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::fs;
-use std::io::{self, Read as _, Seek as _, Write as _};
+use std::io::{self, Seek as _};
 use std::path::{Path, PathBuf};
 
 pub use amplify::Bytes32;
+#[cfg(feature = "heapless")]
+#[cfg_attr(docsrs, doc(cfg(feature = "heapless")))]
+pub use amplify::confined::heapless;
 use cypherhash::Sha256;
 pub use header::{
     FramedLoadError, HeaderNameError, HeaderNameField, STRICT_FILE_HEADER_LEN, STRICT_FILE_MAGIC,
     STRICT_FILE_NAME_LEN, StrictFileHeader, StrictFileSpec,
 };
 use strict_encoding::StdIo;
+use strict_encoding::amplify_io::traits::{Read as IoRead, Write as IoWrite};
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use strict_encoding::derive;
 pub use strict_encoding::{
-    DecodeError, DeserializeError, IoError, MaxLen, SerializeError, SerializedBytes, StrictDecode,
-    StrictDeserialize, StrictEncode, StrictMaxLen, StrictSerialize,
+    ConfinedIoError, DecodeError, DeserializeError, ErrorKind, IoError, MaxLen, ReadRaw,
+    SerializeError, SerializedBytes, StrictDecode, StrictDeserialize, StrictEncode, StrictMaxLen,
+    StrictReader, StrictSerialize, StrictWriter, WriteRaw, amplify_io, confined_io,
 };
 
 use crate::header::HEADER_CHECKSUM_OFFSET;
@@ -238,7 +247,7 @@ fn create_temp_sibling(path: &Path) -> io::Result<(PathBuf, fs::File)> {
 fn write_temp_sibling<T, M>(
     value: &T,
     path: &Path,
-) -> Result<(PathBuf, TempFileGuard), SerializeError>
+) -> Result<(PathBuf, TempFileGuard, usize), SerializeError>
 where
     T: StrictEncode + ?Sized,
     M: StrictMaxLen,
@@ -246,13 +255,13 @@ where
     let (tmp_path, file) = create_temp_sibling(path)?;
     let guard = TempFileGuard::armed(tmp_path.clone());
     let mut writer = io::BufWriter::new(file);
-    M::serialize_io(value, StdIo::new(&mut writer))?;
+    let written = M::serialize_io(value, &mut writer)?;
     writer.flush()?;
     let file = writer.into_inner().map_err(|e| e.into_error())?;
     file.sync_all()?;
     drop(file);
 
-    Ok((tmp_path, guard))
+    Ok((tmp_path, guard, written))
 }
 
 struct HashingWriter<'a, W> {
@@ -260,14 +269,23 @@ struct HashingWriter<'a, W> {
     hasher: &'a mut Sha256,
 }
 
-impl<W: io::Write> io::Write for HashingWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+impl<W: IoWrite> IoWrite for HashingWriter<'_, W> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         let n = self.inner.write(buf)?;
         self.hasher.update(&buf[..n]);
         Ok(n)
     }
 
-    fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<(), IoError> { self.inner.flush() }
 }
 
 fn write_temp_sibling_framed<T, M>(
@@ -305,7 +323,7 @@ where
             inner: &mut writer,
             hasher: &mut hasher,
         };
-        M::serialize_io(value, StdIo::new(&mut hashing))?;
+        M::serialize_io(value, &mut hashing)?;
     }
     writer.flush()?;
 
@@ -351,17 +369,17 @@ fn commit_temp_new(tmp_path: &Path, path: &Path) -> io::Result<()> {
     }
 }
 
-fn save_bounded<T, M>(value: &T, path: &Path) -> Result<(), SerializeError>
+fn save_bounded<T, M>(value: &T, path: &Path) -> Result<usize, SerializeError>
 where
     T: StrictEncode + ?Sized,
     M: StrictMaxLen,
 {
-    let (tmp_path, mut guard) = write_temp_sibling::<T, M>(value, path)?;
+    let (tmp_path, mut guard, written) = write_temp_sibling::<T, M>(value, path)?;
     commit_temp_overwrite(&tmp_path, &mut guard, path)?;
-    Ok(())
+    Ok(written)
 }
 
-fn save_new_bounded<T, M>(value: &T, path: &Path) -> Result<(), SerializeError>
+fn save_new_bounded<T, M>(value: &T, path: &Path) -> Result<usize, SerializeError>
 where
     T: StrictEncode + ?Sized,
     M: StrictMaxLen,
@@ -369,12 +387,12 @@ where
     if fs::symlink_metadata(path).is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
     }
-    let (tmp_path, _guard) = write_temp_sibling::<T, M>(value, path)?;
+    let (tmp_path, _guard, written) = write_temp_sibling::<T, M>(value, path)?;
     commit_temp_new(&tmp_path, path)?;
-    Ok(())
+    Ok(written)
 }
 
-fn save_to_bounded<T, M>(value: &T, path: &Path, overwrite: bool) -> Result<(), SerializeError>
+fn save_to_bounded<T, M>(value: &T, path: &Path, overwrite: bool) -> Result<usize, SerializeError>
 where
     T: StrictEncode + ?Sized,
     M: StrictMaxLen,
@@ -386,18 +404,18 @@ where
     }
 }
 
-fn deserialize_std_stream<T, M>(mut read: impl io::Read) -> Result<T, DeserializeError>
+fn deserialize_io<T, M>(mut read: impl IoRead) -> Result<T, DeserializeError>
 where
     T: StrictDecode,
     M: StrictMaxLen,
 {
-    let val = M::decode_stream_io(StdIo::new(&mut read))?;
+    let val = M::decode_stream_io(&mut read)?;
     let mut probe = [0u8; 1];
     loop {
         match read.read(&mut probe) {
             Ok(0) => return Ok(val),
             Ok(_) => return Err(DeserializeError::DataNotEntirelyConsumed),
-            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.into()),
         }
     }
@@ -410,7 +428,7 @@ where
 {
     let file = fs::File::open(path)?;
     let reader = io::BufReader::new(file);
-    deserialize_std_stream::<T, M>(reader)
+    deserialize_io::<T, M>(reader)
 }
 
 fn save_framed_bounded<T, M>(
@@ -461,8 +479,67 @@ where
     }
 }
 
+fn framed_len_bounded<T, M>(value: &T) -> Result<usize, SerializeError>
+where
+    T: StrictEncode + ?Sized,
+    M: StrictMaxLen,
+{
+    let payload_len = M::serialized_len(value)?;
+    STRICT_FILE_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| IoError::from_kind(ErrorKind::OutOfMemory).into())
+}
+
+fn serialize_framed_to_slice_bounded<T, M>(
+    value: &T,
+    spec: &StrictFileSpec,
+    buf: &mut [u8],
+) -> Result<(StrictFileHeader, usize), SerializeError>
+where
+    T: StrictEncode + ?Sized,
+    M: StrictMaxLen,
+{
+    let max_len = u64::try_from(M::MAX_LEN)
+        .expect("confined serialization larger than u64::MAX must not exist");
+    if buf.len() < STRICT_FILE_HEADER_LEN {
+        M::serialized_len(value)?;
+        return Err(IoError::from_kind(ErrorKind::WriteZero).into());
+    }
+    let (hdr_slot, payload_slot) = buf.split_at_mut(STRICT_FILE_HEADER_LEN);
+    let payload_len = match M::serialize_io(value, &mut *payload_slot) {
+        Ok(len) => len,
+        Err(SerializeError::Io(err)) if err.kind() == ErrorKind::WriteZero => {
+            M::serialized_len(value)?;
+            return Err(SerializeError::Io(err));
+        }
+        Err(err) => return Err(err),
+    };
+    let header = StrictFileHeader::new(spec, max_len, &payload_slot[..payload_len]);
+    hdr_slot.copy_from_slice(&header.to_bytes());
+    Ok((header, STRICT_FILE_HEADER_LEN + payload_len))
+}
+
+fn to_framed_vec_bounded<T, M>(
+    value: &T,
+    spec: &StrictFileSpec,
+) -> Result<(StrictFileHeader, Vec<u8>), SerializeError>
+where
+    T: StrictEncode + ?Sized,
+    M: StrictMaxLen,
+{
+    let total_len = framed_len_bounded::<T, M>(value)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_len)
+        .map_err(|_| IoError::from_kind(ErrorKind::OutOfMemory))?;
+    out.resize(total_len, 0);
+    let (header, written) = serialize_framed_to_slice_bounded::<T, M>(value, spec, &mut out)?;
+    debug_assert_eq!(written, total_len);
+    out.truncate(written);
+    Ok((header, out))
+}
+
 fn read_and_validate_header(
-    reader: &mut impl io::Read,
+    reader: &mut impl IoRead,
     expected_magic: [u8; 4],
     spec: Option<&StrictFileSpec>,
 ) -> Result<(StrictFileHeader, [u8; STRICT_FILE_HEADER_LEN]), FramedLoadError> {
@@ -516,10 +593,9 @@ struct PayloadHashReader<'a, R> {
     hasher: Sha256,
     bytes_read: usize,
     header_max: usize,
-    exceeded_header_max: bool,
 }
 
-impl<'a, R: io::Read> PayloadHashReader<'a, R> {
+impl<'a, R: IoRead> PayloadHashReader<'a, R> {
     fn new(
         inner: &'a mut R,
         header_bytes: &[u8; STRICT_FILE_HEADER_LEN],
@@ -532,23 +608,24 @@ impl<'a, R: io::Read> PayloadHashReader<'a, R> {
             hasher,
             bytes_read: 0,
             header_max,
-            exceeded_header_max: false,
         }
     }
 
-    fn drain_to_eof(&mut self) -> io::Result<()> {
-        let mut scratch = [0u8; 256];
+    fn drain_to_eof(&mut self) -> Result<(), IoError> {
+        let mut scratch = [0u8; 1024];
         loop {
-            let n = self.read(&mut scratch)?;
-            if n == 0 {
-                return Ok(());
+            match self.read(&mut scratch) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(ref err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
             }
         }
     }
 }
 
-impl<R: io::Read> io::Read for PayloadHashReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl<R: IoRead> IoRead for PayloadHashReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -561,22 +638,18 @@ impl<R: io::Read> io::Read for PayloadHashReader<'_, R> {
         if n == 0 {
             return Ok(0);
         }
-        if self.bytes_read.saturating_add(n) > self.header_max {
-            self.exceeded_header_max = true;
-            return Err(io::Error::other("payload exceeds header max_len"));
+        let next = self.bytes_read.saturating_add(n);
+        if next > self.header_max {
+            return Err(ConfinedIoError::Oversize {
+                count: next,
+                max: self.header_max,
+            }
+            .into());
         }
-        self.bytes_read += n;
+        self.bytes_read = next;
         self.hasher.update(&buf[..n]);
         Ok(n)
     }
-}
-
-fn oversize_err(max_len: usize) -> FramedLoadError {
-    DecodeError::Confinement(amplify::confined::Error::Oversize {
-        len: max_len.saturating_add(1),
-        max_len,
-    })
-    .into()
 }
 
 fn check_effective_max(
@@ -593,27 +666,51 @@ fn check_effective_max(
     Ok(usize::try_from(header.max_len).unwrap_or(max_len))
 }
 
-fn load_framed_bounded<T, M>(
+fn from_framed_slice_bounded<T, M>(
     spec: Option<&StrictFileSpec>,
-    path: &Path,
+    mut data: &[u8],
 ) -> Result<(StrictFileHeader, T), FramedLoadError>
 where
     T: StrictDecode,
     M: StrictMaxLen,
 {
-    let file = fs::File::open(path)?;
-    let mut reader = io::BufReader::new(file);
+    let expected_magic = spec.map_or(STRICT_FILE_MAGIC, |s| s.magic);
+    let (header, _) = read_and_validate_header(&mut data, expected_magic, spec)?;
+    let effective_max = check_effective_max(&header, M::MAX_LEN)?;
+    if data.len() > effective_max {
+        return Err(
+            DecodeError::Confinement(amplify::confined::Error::Oversize {
+                len: data.len(),
+                max_len: effective_max,
+            })
+            .into(),
+        );
+    }
+    let found = header.compute_checksum(data);
+    if found != header.checksum {
+        return Err(FramedLoadError::ChecksumMismatch {
+            expected: header.checksum,
+            found,
+        });
+    }
+    let val = M::from_serialized_slice::<T>(data)?;
+    Ok((header, val))
+}
+
+fn load_framed_io<T, M>(
+    spec: Option<&StrictFileSpec>,
+    mut reader: impl IoRead,
+) -> Result<(StrictFileHeader, T), FramedLoadError>
+where
+    T: StrictDecode,
+    M: StrictMaxLen,
+{
     let expected_magic = spec.map_or(STRICT_FILE_MAGIC, |s| s.magic);
     let (header, header_bytes) = read_and_validate_header(&mut reader, expected_magic, spec)?;
     let effective_max = check_effective_max(&header, M::MAX_LEN)?;
 
     let mut payload_reader = PayloadHashReader::new(&mut reader, &header_bytes, effective_max);
-    let res = deserialize_std_stream::<T, M>(&mut payload_reader);
-    if payload_reader.exceeded_header_max {
-        return Err(oversize_err(effective_max));
-    }
-
-    match res {
+    match deserialize_io::<T, M>(&mut payload_reader) {
         Ok(value) => {
             let found = Bytes32::from_array(payload_reader.hasher.finalize());
             if found != header.checksum {
@@ -628,23 +725,64 @@ where
             if matches!(err, DeserializeError::Decode(DecodeError::Confinement(_))) {
                 return Err(err.into());
             }
-            if payload_reader.drain_to_eof().is_ok() {
-                let found = Bytes32::from_array(payload_reader.hasher.finalize());
-                if found != header.checksum {
-                    return Err(FramedLoadError::ChecksumMismatch {
-                        expected: header.checksum,
-                        found,
-                    });
+            match payload_reader.drain_to_eof() {
+                Ok(()) => {
+                    let found = Bytes32::from_array(payload_reader.hasher.finalize());
+                    if found != header.checksum {
+                        return Err(FramedLoadError::ChecksumMismatch {
+                            expected: header.checksum,
+                            found,
+                        });
+                    }
                 }
-            } else if payload_reader.exceeded_header_max {
-                return Err(oversize_err(effective_max));
+                Err(drain_err) => {
+                    if let DecodeError::Confinement(conf) = DecodeError::from(drain_err) {
+                        return Err(DecodeError::Confinement(conf).into());
+                    }
+                }
             }
             Err(err.into())
         }
     }
 }
 
-/// Atomically encodes `value` to a file at `path`, enforcing a `MAX`-byte limit.
+fn load_framed_bounded<T, M>(
+    spec: Option<&StrictFileSpec>,
+    path: &Path,
+) -> Result<(StrictFileHeader, T), FramedLoadError>
+where
+    T: StrictDecode,
+    M: StrictMaxLen,
+{
+    let file = fs::File::open(path)?;
+    load_framed_io::<T, M>(spec, io::BufReader::new(file))
+}
+
+fn inspect_framed_io(mut reader: impl IoRead) -> Result<StrictFileHeader, FramedLoadError> {
+    let (header, _) = read_and_validate_header(&mut reader, STRICT_FILE_MAGIC, None)?;
+    Ok(header)
+}
+
+fn verify_framed_io<const MAX: usize>(
+    mut reader: impl IoRead,
+) -> Result<StrictFileHeader, FramedLoadError> {
+    let (header, header_bytes) = read_and_validate_header(&mut reader, STRICT_FILE_MAGIC, None)?;
+    let effective_max = check_effective_max(&header, MAX)?;
+
+    let mut payload_reader = PayloadHashReader::new(&mut reader, &header_bytes, effective_max);
+    payload_reader.drain_to_eof()?;
+    let found = Bytes32::from_array(payload_reader.hasher.finalize());
+    if found != header.checksum {
+        return Err(FramedLoadError::ChecksumMismatch {
+            expected: header.checksum,
+            found,
+        });
+    }
+    Ok(header)
+}
+
+/// Atomically encodes `value` to a file at `path`, enforcing a `MAX`-byte limit and returning the
+/// exact number of bytes written.
 ///
 /// Writes to a sibling temporary file in the same directory, flushes and `sync_all`s the file
 /// contents, and atomically renames it over `path`. If encoding or confinement fails mid-stream,
@@ -656,15 +794,16 @@ where
 pub fn strict_save<T, const MAX: usize>(
     value: &T,
     path: impl AsRef<Path>,
-) -> Result<(), SerializeError>
+) -> Result<usize, SerializeError>
 where
     T: StrictEncode + ?Sized,
 {
     save_bounded::<T, MaxLen<MAX>>(value, path.as_ref())
 }
 
-/// Atomically encodes `value` to a newly created file at `path`, enforcing a `MAX`-byte limit and
-/// failing with [`std::io::ErrorKind::AlreadyExists`] if `path` already exists.
+/// Atomically encodes `value` to a newly created file at `path`, enforcing a `MAX`-byte limit,
+/// returning the exact number of bytes written, and failing with [`ErrorKind::AlreadyExists`] if
+/// `path` already exists.
 ///
 /// Encodes and `sync_all`s a sibling temporary file before linking it at `path`, ensuring
 /// concurrent readers never observe partial data and failed encodings never leave an empty or
@@ -672,21 +811,21 @@ where
 pub fn strict_save_new<T, const MAX: usize>(
     value: &T,
     path: impl AsRef<Path>,
-) -> Result<(), SerializeError>
+) -> Result<usize, SerializeError>
 where
     T: StrictEncode + ?Sized,
 {
     save_new_bounded::<T, MaxLen<MAX>>(value, path.as_ref())
 }
 
-/// Atomically encodes `value` to `path` within `MAX` bytes, either replacing an existing file when
-/// `overwrite` is `true` ([`strict_save`]) or requiring exclusive creation when `overwrite` is
-/// `false` ([`strict_save_new`]).
+/// Atomically encodes `value` to `path` within `MAX` bytes and returns the exact number of bytes
+/// written, either replacing an existing file when `overwrite` is `true` ([`strict_save`]) or
+/// requiring exclusive creation when `overwrite` is `false` ([`strict_save_new`]).
 pub fn strict_save_to<T, const MAX: usize>(
     value: &T,
     path: impl AsRef<Path>,
     overwrite: bool,
-) -> Result<(), SerializeError>
+) -> Result<usize, SerializeError>
 where
     T: StrictEncode + ?Sized,
 {
@@ -717,7 +856,7 @@ where
 
 /// Atomically encodes `value` preceded by a 128-byte [`StrictFileHeader`] (with SHA-256 checksum)
 /// to a newly created file at `path`, enforcing a `MAX`-byte payload limit and failing with
-/// [`std::io::ErrorKind::AlreadyExists`] if `path` already exists.
+/// [`ErrorKind::AlreadyExists`] if `path` already exists.
 pub fn strict_save_framed_new<T, const MAX: usize>(
     value: &T,
     spec: &StrictFileSpec,
@@ -731,7 +870,7 @@ where
 
 /// Atomically encodes `value` preceded by a 128-byte [`StrictFileHeader`] (with SHA-256 checksum)
 /// to `path` within `MAX` payload bytes, overwriting when `overwrite` is `true` or failing with
-/// [`std::io::ErrorKind::AlreadyExists`] when `overwrite` is `false`.
+/// [`ErrorKind::AlreadyExists`] when `overwrite` is `false`.
 pub fn strict_save_framed_to<T, const MAX: usize>(
     value: &T,
     spec: &StrictFileSpec,
@@ -742,6 +881,42 @@ where
     T: StrictEncode + ?Sized,
 {
     save_framed_to_bounded::<T, MaxLen<MAX>>(value, spec, path.as_ref(), overwrite)
+}
+
+/// Computes the total framed byte length (`128` + payload bytes) of `value` within `MAX` payload
+/// bytes without allocating or touching the filesystem.
+pub fn strict_framed_len<T, const MAX: usize>(value: &T) -> Result<usize, SerializeError>
+where T: StrictEncode + ?Sized {
+    framed_len_bounded::<T, MaxLen<MAX>>(value)
+}
+
+/// Encodes `value` preceded by a 128-byte [`StrictFileHeader`] (with SHA-256 checksum) directly
+/// into `buf` within `MAX` payload bytes without heap allocation, returning the computed header
+/// and total bytes written (`128` + payload length).
+///
+/// Returns [`SerializeError::Confinement`] if `value` exceeds `MAX` bytes, or
+/// [`SerializeError::Io`] ([`ErrorKind::WriteZero`]) if `buf` cannot hold the framed output.
+pub fn strict_serialize_framed_to_slice<T, const MAX: usize>(
+    value: &T,
+    spec: &StrictFileSpec,
+    buf: &mut [u8],
+) -> Result<(StrictFileHeader, usize), SerializeError>
+where
+    T: StrictEncode + ?Sized,
+{
+    serialize_framed_to_slice_bounded::<T, MaxLen<MAX>>(value, spec, buf)
+}
+
+/// Encodes `value` preceded by a 128-byte [`StrictFileHeader`] (with SHA-256 checksum) into a
+/// newly allocated `Vec<u8>` within `MAX` payload bytes.
+pub fn strict_to_framed_vec<T, const MAX: usize>(
+    value: &T,
+    spec: &StrictFileSpec,
+) -> Result<(StrictFileHeader, Vec<u8>), SerializeError>
+where
+    T: StrictEncode + ?Sized,
+{
+    to_framed_vec_bounded::<T, MaxLen<MAX>>(value, spec)
 }
 
 /// Loads `T` from a header-framed strict file at `path` within `MAX` payload bytes, verifying
@@ -768,12 +943,64 @@ where T: StrictDecode {
     load_framed_bounded::<T, MaxLen<MAX>>(None, path.as_ref())
 }
 
+/// Decodes `T` from an in-memory framed byte slice within `MAX` payload bytes, verifying `spec`
+/// (`magic`, `lib_name`, `type_name`, `sem_id`), `header.max_len <= MAX`, full-frame SHA-256
+/// checksum, and trailing-byte absence.
+pub fn strict_from_framed_slice<T, const MAX: usize>(
+    spec: &StrictFileSpec,
+    data: &[u8],
+) -> Result<(StrictFileHeader, T), FramedLoadError>
+where
+    T: StrictDecode,
+{
+    from_framed_slice_bounded::<T, MaxLen<MAX>>(Some(spec), data)
+}
+
+/// Decodes `T` and its [`StrictFileHeader`] from an in-memory framed byte slice within `MAX`
+/// payload bytes, verifying [`STRICT_FILE_MAGIC`], header name validity, `header.max_len <= MAX`,
+/// full-frame SHA-256 checksum, and trailing-byte absence without restricting `lib_name`,
+/// `type_name`, or `sem_id`.
+pub fn strict_from_framed_slice_any<T, const MAX: usize>(
+    data: &[u8],
+) -> Result<(StrictFileHeader, T), FramedLoadError>
+where T: StrictDecode {
+    from_framed_slice_bounded::<T, MaxLen<MAX>>(None, data)
+}
+
+/// Deserializes `T` from a framed [`std::io::Read`] stream within `MAX` payload bytes, verifying
+/// `spec`, `header.max_len <= MAX`, clean EOF, and the SHA-256 checksum.
+pub fn strict_deserialize_framed<T, const MAX: usize>(
+    spec: &StrictFileSpec,
+    read: impl io::Read,
+) -> Result<(StrictFileHeader, T), FramedLoadError>
+where
+    T: StrictDecode,
+{
+    load_framed_io::<T, MaxLen<MAX>>(Some(spec), StdIo::new(read))
+}
+
+/// Deserializes `T` and its [`StrictFileHeader`] from a framed [`std::io::Read`] stream within
+/// `MAX` payload bytes, verifying [`STRICT_FILE_MAGIC`], header name validity,
+/// `header.max_len <= MAX`, clean EOF, and the SHA-256 checksum without restricting `lib_name`,
+/// `type_name`, or `sem_id`.
+pub fn strict_deserialize_framed_any<T, const MAX: usize>(
+    read: impl io::Read,
+) -> Result<(StrictFileHeader, T), FramedLoadError>
+where T: StrictDecode {
+    load_framed_io::<T, MaxLen<MAX>>(None, StdIo::new(read))
+}
+
 /// Reads and validates the 128-byte [`StrictFileHeader`] from `path` (checking
 /// [`STRICT_FILE_MAGIC`] and ASCII name slots) without reading or decoding the payload.
 pub fn strict_inspect_file(path: impl AsRef<Path>) -> Result<StrictFileHeader, FramedLoadError> {
-    let mut file = fs::File::open(path)?;
-    let (header, _) = read_and_validate_header(&mut file, STRICT_FILE_MAGIC, None)?;
-    Ok(header)
+    let file = fs::File::open(path)?;
+    inspect_framed_io(file)
+}
+
+/// Reads and validates the 128-byte [`StrictFileHeader`] from a [`std::io::Read`] stream (checking
+/// [`STRICT_FILE_MAGIC`] and ASCII name slots) without reading or decoding the payload.
+pub fn strict_inspect_framed(read: impl io::Read) -> Result<StrictFileHeader, FramedLoadError> {
+    inspect_framed_io(StdIo::new(read))
 }
 
 /// Verifies the 128-byte [`StrictFileHeader`] and full-file SHA-256 checksum of `path` within
@@ -782,25 +1009,15 @@ pub fn strict_verify_file<const MAX: usize>(
     path: impl AsRef<Path>,
 ) -> Result<StrictFileHeader, FramedLoadError> {
     let file = fs::File::open(path)?;
-    let mut reader = io::BufReader::new(file);
-    let (header, header_bytes) = read_and_validate_header(&mut reader, STRICT_FILE_MAGIC, None)?;
-    let effective_max = check_effective_max(&header, MAX)?;
+    verify_framed_io::<MAX>(io::BufReader::new(file))
+}
 
-    let mut payload_reader = PayloadHashReader::new(&mut reader, &header_bytes, effective_max);
-    if let Err(err) = payload_reader.drain_to_eof() {
-        if payload_reader.exceeded_header_max {
-            return Err(oversize_err(effective_max));
-        }
-        return Err(err.into());
-    }
-    let found = Bytes32::from_array(payload_reader.hasher.finalize());
-    if found != header.checksum {
-        return Err(FramedLoadError::ChecksumMismatch {
-            expected: header.checksum,
-            found,
-        });
-    }
-    Ok(header)
+/// Verifies the 128-byte [`StrictFileHeader`] and full-stream SHA-256 checksum from `read` within
+/// `MAX` payload bytes without requiring knowledge of the Rust payload type.
+pub fn strict_verify_framed<const MAX: usize>(
+    read: impl io::Read,
+) -> Result<StrictFileHeader, FramedLoadError> {
+    verify_framed_io::<MAX>(StdIo::new(read))
 }
 
 /// Confined atomic file serialization bounded by [`StrictSerialize::MaxLen`].
@@ -808,40 +1025,41 @@ pub fn strict_verify_file<const MAX: usize>(
 /// Blanket-implemented for every [`StrictSerialize`] type so every file save automatically enforces
 /// `<Self as StrictSerialize>::MaxLen` without repeating turbofish parameters at call sites.
 pub trait StrictFileSave: StrictSerialize {
-    /// Atomically serializes `self` to a file at `path`, enforcing [`StrictSerialize::MaxLen`].
+    /// Atomically serializes `self` to a file at `path`, enforcing [`StrictSerialize::MaxLen`] and
+    /// returning the exact number of bytes written.
     ///
     /// Writes to a sibling temporary file in the target directory, flushes and `sync_all`s the
     /// contents, and atomically renames it over `path`. Any existing file at `path` remains intact
     /// if serialization or confinement fails.
     #[inline]
-    fn strict_save(&self, path: impl AsRef<Path>) -> Result<(), SerializeError> {
+    fn strict_save(&self, path: impl AsRef<Path>) -> Result<usize, SerializeError> {
         save_bounded::<Self, Self::MaxLen>(self, path.as_ref())
     }
 
     /// Atomically serializes `self` to a newly created file at `path` within
-    /// [`StrictSerialize::MaxLen`], failing with [`std::io::ErrorKind::AlreadyExists`] if `path`
-    /// already exists.
+    /// [`StrictSerialize::MaxLen`], returning the exact number of bytes written and failing with
+    /// [`ErrorKind::AlreadyExists`] if `path` already exists.
     #[inline]
-    fn strict_save_new(&self, path: impl AsRef<Path>) -> Result<(), SerializeError> {
+    fn strict_save_new(&self, path: impl AsRef<Path>) -> Result<usize, SerializeError> {
         save_new_bounded::<Self, Self::MaxLen>(self, path.as_ref())
     }
 
-    /// Atomically serializes `self` to `path` within [`StrictSerialize::MaxLen`], overwriting an
-    /// existing file when `overwrite` is `true` or failing with
-    /// [`std::io::ErrorKind::AlreadyExists`] when `overwrite` is `false`.
+    /// Atomically serializes `self` to `path` within [`StrictSerialize::MaxLen`] and returns the
+    /// exact number of bytes written, overwriting an existing file when `overwrite` is `true` or
+    /// failing with [`ErrorKind::AlreadyExists`] when `overwrite` is `false`.
     #[inline]
     fn strict_save_to(
         &self,
         path: impl AsRef<Path>,
         overwrite: bool,
-    ) -> Result<(), SerializeError> {
+    ) -> Result<usize, SerializeError> {
         save_to_bounded::<Self, Self::MaxLen>(self, path.as_ref(), overwrite)
     }
 
     /// Atomically serializes `self` to a file at `path` (alias for
     /// [`StrictFileSave::strict_save`]).
     #[inline]
-    fn strict_serialize_to_file(&self, path: impl AsRef<Path>) -> Result<(), SerializeError> {
+    fn strict_serialize_to_file(&self, path: impl AsRef<Path>) -> Result<usize, SerializeError> {
         self.strict_save(path)
     }
 
@@ -852,7 +1070,7 @@ pub trait StrictFileSave: StrictSerialize {
         &self,
         path: impl AsRef<Path>,
         overwrite: bool,
-    ) -> Result<(), SerializeError> {
+    ) -> Result<usize, SerializeError> {
         self.strict_save_to(path, overwrite)
     }
 }
@@ -907,7 +1125,7 @@ pub trait StrictFileMeta: StrictSerialize {
     }
 }
 
-/// Atomic header-framed file serialization bounded by [`StrictSerialize::MaxLen`].
+/// Header-framed atomic file and in-memory serialization bounded by [`StrictSerialize::MaxLen`].
 ///
 /// Blanket-implemented for every [`StrictFileMeta`] type.
 pub trait StrictFramedSave: StrictFileMeta {
@@ -923,7 +1141,7 @@ pub trait StrictFramedSave: StrictFileMeta {
     }
 
     /// Atomically serializes `self` with its 128-byte [`StrictFileHeader`] and SHA-256 checksum to
-    /// a newly created file at `path`, failing with [`std::io::ErrorKind::AlreadyExists`] if `path`
+    /// a newly created file at `path`, failing with [`ErrorKind::AlreadyExists`] if `path`
     /// already exists.
     #[inline]
     fn strict_save_framed_new(
@@ -936,7 +1154,7 @@ pub trait StrictFramedSave: StrictFileMeta {
 
     /// Atomically serializes `self` with its 128-byte [`StrictFileHeader`] and SHA-256 checksum to
     /// `path`, overwriting when `overwrite` is `true` or failing with
-    /// [`std::io::ErrorKind::AlreadyExists`] when `overwrite` is `false`.
+    /// [`ErrorKind::AlreadyExists`] when `overwrite` is `false`.
     #[inline]
     fn strict_save_framed_to(
         &self,
@@ -946,12 +1164,38 @@ pub trait StrictFramedSave: StrictFileMeta {
         let spec = Self::strict_file_spec();
         save_framed_to_bounded::<Self, Self::MaxLen>(self, &spec, path.as_ref(), overwrite)
     }
+
+    /// Computes the exact framed byte length (`128` + payload length) of `self` within
+    /// [`StrictSerialize::MaxLen`] without allocating or touching disk.
+    #[inline]
+    fn strict_framed_len(&self) -> Result<usize, SerializeError> {
+        framed_len_bounded::<Self, Self::MaxLen>(self)
+    }
+
+    /// Serializes `self` with its 128-byte [`StrictFileHeader`] and SHA-256 checksum directly into
+    /// `buf` without heap allocation, returning the computed header and total bytes written.
+    #[inline]
+    fn strict_serialize_framed_to_slice(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(StrictFileHeader, usize), SerializeError> {
+        let spec = Self::strict_file_spec();
+        serialize_framed_to_slice_bounded::<Self, Self::MaxLen>(self, &spec, buf)
+    }
+
+    /// Serializes `self` with its 128-byte [`StrictFileHeader`] and SHA-256 checksum into a newly
+    /// allocated `Vec<u8>` bounded by [`StrictSerialize::MaxLen`].
+    #[inline]
+    fn to_strict_framed_vec(&self) -> Result<(StrictFileHeader, Vec<u8>), SerializeError> {
+        let spec = Self::strict_file_spec();
+        to_framed_vec_bounded::<Self, Self::MaxLen>(self, &spec)
+    }
 }
 
 impl<T: StrictFileMeta + ?Sized> StrictFramedSave for T {}
 
-/// Header-framed file deserialization bounded by [`StrictSerialize::MaxLen`] with metadata and
-/// SHA-256 checksum verification.
+/// Header-framed file, slice, and stream deserialization bounded by [`StrictSerialize::MaxLen`]
+/// with metadata and SHA-256 checksum verification.
 ///
 /// Blanket-implemented for every type implementing both [`StrictFileMeta`] and
 /// [`StrictDeserialize`].
@@ -970,6 +1214,41 @@ pub trait StrictFramedLoad: StrictFileMeta + StrictDeserialize {
     ) -> Result<(StrictFileHeader, Self), FramedLoadError> {
         let spec = Self::strict_file_spec();
         load_framed_bounded::<Self, Self::MaxLen>(Some(&spec), path.as_ref())
+    }
+
+    /// Deserializes `Self` from an in-memory framed byte slice, verifying [`StrictFileMeta`]
+    /// header fields, [`StrictSerialize::MaxLen`], the SHA-256 checksum, and trailing-byte
+    /// absence.
+    #[inline]
+    fn from_strict_framed_slice(data: &[u8]) -> Result<Self, FramedLoadError> {
+        Self::from_strict_framed_slice_with_header(data).map(|(_, val)| val)
+    }
+
+    /// Deserializes `Self` alongside its validated [`StrictFileHeader`] from an in-memory framed
+    /// byte slice.
+    #[inline]
+    fn from_strict_framed_slice_with_header(
+        data: &[u8],
+    ) -> Result<(StrictFileHeader, Self), FramedLoadError> {
+        let spec = Self::strict_file_spec();
+        from_framed_slice_bounded::<Self, Self::MaxLen>(Some(&spec), data)
+    }
+
+    /// Deserializes `Self` from a framed [`std::io::Read`] stream, verifying [`StrictFileMeta`]
+    /// header fields, [`StrictSerialize::MaxLen`], clean EOF, and the SHA-256 checksum.
+    #[inline]
+    fn strict_deserialize_framed(read: impl io::Read) -> Result<Self, FramedLoadError> {
+        Self::strict_deserialize_framed_with_header(read).map(|(_, val)| val)
+    }
+
+    /// Deserializes `Self` alongside its validated [`StrictFileHeader`] from a framed
+    /// [`std::io::Read`] stream.
+    #[inline]
+    fn strict_deserialize_framed_with_header(
+        read: impl io::Read,
+    ) -> Result<(StrictFileHeader, Self), FramedLoadError> {
+        let spec = Self::strict_file_spec();
+        load_framed_io::<Self, Self::MaxLen>(Some(&spec), StdIo::new(read))
     }
 }
 

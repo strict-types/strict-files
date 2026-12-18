@@ -22,8 +22,8 @@
 
 //! Fixed 128-byte [`StrictFileHeader`] and metadata types for framed strict files.
 
+use core::error::Error;
 use core::fmt::{self, Display, Formatter};
-use std::error::Error;
 use std::io;
 
 use amplify::Bytes32;
@@ -386,26 +386,19 @@ impl StrictFileHeader {
 }
 
 impl StrictEncode for StrictFileHeader {
-    fn strict_encode<W: WriteRaw>(&self, writer: W) -> Result<W, IoError> {
-        let writer = self.magic.strict_encode(writer)?;
-        let writer = self.max_len.strict_encode(writer)?;
-        let writer = self.lib_name.strict_encode(writer)?;
-        let writer = self.type_name.strict_encode(writer)?;
-        let writer = self.sem_id.strict_encode(writer)?;
-        self.checksum.strict_encode(writer)
+    #[inline]
+    fn strict_encode<W: WriteRaw>(&self, mut writer: W) -> Result<W, IoError> {
+        writer.write_raw_array(self.to_bytes())?;
+        Ok(writer)
     }
 }
 
 impl StrictDecode for StrictFileHeader {
+    #[inline]
     fn strict_decode(reader: &mut impl ReadRaw) -> Result<Self, DecodeError> {
-        Ok(Self {
-            magic: <[u8; 4]>::strict_decode(reader)?,
-            max_len: u64::strict_decode(reader)?,
-            lib_name: <[u8; STRICT_FILE_NAME_LEN]>::strict_decode(reader)?,
-            type_name: <[u8; STRICT_FILE_NAME_LEN]>::strict_decode(reader)?,
-            sem_id: Bytes32::strict_decode(reader)?,
-            checksum: Bytes32::strict_decode(reader)?,
-        })
+        Ok(Self::from_bytes(
+            &reader.read_raw_array::<STRICT_FILE_HEADER_LEN>()?,
+        ))
     }
 }
 

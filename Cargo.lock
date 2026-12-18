@@ -129,6 +129,7 @@ dependencies = [
  "amplify_ascii",
  "amplify_num",
  "collections-traits",
+ "heapless",
  "indexmap",
  "serde",
 ]
