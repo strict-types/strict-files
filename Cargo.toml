@@ -30,6 +30,7 @@ unimplemented = "warn"
 
 [dependencies]
 amplify = { version = "5.0.0-beta.5", default-features = false, features = ["std", "hex"] }
+cypherhash = { version = "0.2.0", default-features = false, features = ["std"] }
 strict_encoding = { version = "3.0.0-beta.1", path = "../strict-encoding/rust", default-features = false, features = ["std"] }
 
 [features]

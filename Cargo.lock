@@ -145,6 +145,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cypherhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64a786089dd8d30516c6771aeb494c740ad23cbd1142bae18fbcf8c010613c67"
+dependencies = [
+ "amplify_io",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -264,6 +273,7 @@ name = "strict_files"
 version = "0.1.0"
 dependencies = [
  "amplify",
+ "cypherhash",
  "strict_encoding",
 ]
 

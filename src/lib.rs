@@ -129,7 +129,6 @@
 pub extern crate strict_encoding;
 
 mod header;
-mod sha256;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::fs;
@@ -137,10 +136,12 @@ use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
 pub use amplify::Bytes32;
+use cypherhash::Sha256;
 pub use header::{
     FramedLoadError, HeaderNameError, HeaderNameField, STRICT_FILE_HEADER_LEN, STRICT_FILE_MAGIC,
     STRICT_FILE_NAME_LEN, StrictFileHeader, StrictFileSpec,
 };
+use strict_encoding::StdIo;
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use strict_encoding::derive;
@@ -150,7 +151,6 @@ pub use strict_encoding::{
 };
 
 use crate::header::HEADER_CHECKSUM_OFFSET;
-use crate::sha256::Sha256;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -246,7 +246,7 @@ where
     let (tmp_path, file) = create_temp_sibling(path)?;
     let guard = TempFileGuard::armed(tmp_path.clone());
     let mut writer = io::BufWriter::new(file);
-    M::serialize_stream(value, &mut writer)?;
+    M::serialize_io(value, StdIo::new(&mut writer))?;
     writer.flush()?;
     let file = writer.into_inner().map_err(|e| e.into_error())?;
     file.sync_all()?;
@@ -305,7 +305,7 @@ where
             inner: &mut writer,
             hasher: &mut hasher,
         };
-        M::serialize_stream(value, &mut hashing)?;
+        M::serialize_io(value, StdIo::new(&mut hashing))?;
     }
     writer.flush()?;
 
@@ -386,6 +386,23 @@ where
     }
 }
 
+fn deserialize_std_stream<T, M>(mut read: impl io::Read) -> Result<T, DeserializeError>
+where
+    T: StrictDecode,
+    M: StrictMaxLen,
+{
+    let val = M::decode_stream_io(StdIo::new(&mut read))?;
+    let mut probe = [0u8; 1];
+    loop {
+        match read.read(&mut probe) {
+            Ok(0) => return Ok(val),
+            Ok(_) => return Err(DeserializeError::DataNotEntirelyConsumed),
+            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
 fn load_bounded<T, M>(path: &Path) -> Result<T, DeserializeError>
 where
     T: StrictDecode,
@@ -393,7 +410,7 @@ where
 {
     let file = fs::File::open(path)?;
     let reader = io::BufReader::new(file);
-    M::deserialize_stream(reader)
+    deserialize_std_stream::<T, M>(reader)
 }
 
 fn save_framed_bounded<T, M>(
@@ -591,7 +608,7 @@ where
     let effective_max = check_effective_max(&header, M::MAX_LEN)?;
 
     let mut payload_reader = PayloadHashReader::new(&mut reader, &header_bytes, effective_max);
-    let res = M::deserialize_stream(&mut payload_reader);
+    let res = deserialize_std_stream::<T, M>(&mut payload_reader);
     if payload_reader.exceeded_header_max {
         return Err(oversize_err(effective_max));
     }

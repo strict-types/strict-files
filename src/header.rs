@@ -27,12 +27,11 @@ use std::error::Error;
 use std::io;
 
 use amplify::Bytes32;
+use cypherhash::Sha256;
 use strict_encoding::{
     DecodeError, DeserializeError, IoError, MaxLen, ReadRaw, StrictDecode, StrictDeserialize,
     StrictEncode, StrictSerialize, WriteRaw,
 };
-
-use crate::sha256::Sha256;
 
 /// Default four-byte magic (`"SE\0\0"`) identifying a framed strict-encoded file.
 pub const STRICT_FILE_MAGIC: [u8; 4] = *b"SE\0\0";

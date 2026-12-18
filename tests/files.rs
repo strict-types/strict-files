@@ -531,7 +531,12 @@ fn header_wire_layout_and_name_validation() {
     assert_eq!(&bytes[38..44], b"MyType");
     assert_eq!(&bytes[44..64], &[0u8; 20]);
     assert_eq!(&bytes[64..96], &[0x77u8; 32]);
-    assert_eq!(&bytes[96..128], hdr.checksum.as_slice());
+    let expected_digest = cypherhash::Sha256::new()
+        .chain_update(&bytes[0..96])
+        .chain_update(&payload)
+        .finalize();
+    assert_eq!(hdr.checksum.as_slice(), &expected_digest);
+    assert_eq!(&bytes[96..128], &expected_digest);
 
     let serialized = hdr.to_strict_serialized().unwrap();
     assert_eq!(serialized.as_slice(), &bytes[..]);

@@ -14,4 +14,4 @@ Change Log
   `StrictFramedSave`, `StrictFramedLoad`, `strict_save_framed`, `strict_save_framed_new`,
   `strict_save_framed_to`, `strict_load_framed`, `strict_load_framed_any`, `strict_inspect_file`,
   and `strict_verify_file`) with magic, `max_len`, library/type names, `SemId`, and full-file
-  SHA-256 checksum verification based on `strict_encoding` PR #50.
+  SHA-256 checksum verification (`cypherhash`) based on `strict_encoding` PR #50.
