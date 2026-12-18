@@ -14,8 +14,9 @@ Deterministic and confined atomic file persistence for [strict-encoded](https://
 data structures and [strict types](https://strict-types.org).
 
 This crate forbids `unsafe` code and enforces static maximum byte-size confinement
-(`StrictSerialize::MaxLen`) at the trait level, atomic write-sync-rename durability, and strict
-trailing-byte rejection when reading persisted files.
+(`StrictSerialize::MaxLen`) at the trait level, atomic write-sync-rename durability, strict
+trailing-byte rejection when reading persisted files, and optional 128-byte self-describing
+checksummed headers (`StrictFileHeader`).
 
 The development of the library is performed by [UBIDECO Labs](https://ubideco.org),
 a part of [InDCS](https://indcs.org).
@@ -56,11 +57,49 @@ struct StateSnapshot {
   fails.
 - `StrictFileSave::strict_save_new` atomically persists to a brand-new path, failing with
   `ErrorKind::AlreadyExists` instead of overwriting an existing file.
+- `StrictFileSave::strict_save_to` (and alias `strict_serialize_to_path`) accepts an explicit
+  `overwrite: bool` flag, dispatching atomically between `strict_save` and `strict_save_new`.
 - `StrictFileLoad::strict_load` (and alias `strict_deserialize_from_file`) deserializes within
   `StrictSerialize::MaxLen` bytes and rejects trailing unconsumed bytes with
   `DeserializeError::DataNotEntirelyConsumed`.
-- Standalone `strict_save`, `strict_save_new`, and `strict_load` functions accept an explicit
-  `const MAX: usize` bound for ad-hoc or foreign `StrictEncode` / `StrictDecode` types.
+- Standalone `strict_save`, `strict_save_new`, `strict_save_to`, and `strict_load` functions accept
+  an explicit `const MAX: usize` bound for ad-hoc or foreign `StrictEncode` / `StrictDecode` types.
+
+### Framed self-describing files (`StrictFileHeader`)
+
+For persisted files that need magic-byte detection, type/schema identification, and on-disk
+bit-rot protection, implement `StrictFileMeta` (or pass a `StrictFileSpec` to standalone functions)
+to prepend a fixed 128-byte `StrictFileHeader` (`"SE\0\0"` magic, `max_len`, 26-byte `lib_name` and
+`type_name`, 32-byte `SemId`, and full-file SHA-256 `checksum`):
+
+```rust
+use strict_encoding::{StrictDecode, StrictDeserialize, StrictEncode, StrictSerialize};
+use strict_files::{
+    Bytes32, StrictFileMeta, StrictFramedLoad, StrictFramedSave, strict_inspect_file,
+    strict_verify_file,
+};
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(StrictEncode, StrictDecode, StrictSerialize, StrictDeserialize)]
+#[strict_type(max_len = 4096)]
+struct StateSnapshot {
+    epoch: u64,
+    checksum: [u8; 32],
+}
+
+impl StrictFileMeta for StateSnapshot {
+    const LIB_NAME: &'static str = "Consensus";
+    const TYPE_NAME: &'static str = "StateSnapshot";
+    const SEM_ID: Bytes32 = Bytes32::zero();
+}
+```
+
+- `StrictFramedSave::strict_save_framed`, `strict_save_framed_new`, and `strict_save_framed_to`
+  atomically stream the 128-byte header and payload while computing the full-file SHA-256 digest.
+- `StrictFramedLoad::strict_load_framed` (and `strict_load_framed_with_header`) verifies magic,
+  library/type names, `SemId`, `max_len`, trailing-byte absence, and the SHA-256 checksum.
+- `strict_inspect_file` and `strict_verify_file` inspect header metadata and verify SHA-256 disk
+  integrity without needing the concrete Rust payload type.
 
 ### Feature flags
 

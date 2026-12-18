@@ -28,9 +28,14 @@ use std::path::{Path, PathBuf};
 use amplify::confined::{self, Confined};
 use strict_encoding::{ErrorKind, ReadRaw, WriteRaw};
 use strict_files::{
-    DecodeError, DeserializeError, IoError, MaxLen, SerializeError, SerializedBytes, StrictDecode,
-    StrictDeserialize, StrictEncode, StrictFileLoad, StrictFileSave, StrictMaxLen, StrictSerialize,
-    strict_load, strict_save, strict_save_new,
+    Bytes32, DecodeError, DeserializeError, FramedLoadError, HeaderNameError, HeaderNameField,
+    IoError, MaxLen, STRICT_FILE_HEADER_LEN, STRICT_FILE_MAGIC, STRICT_FILE_NAME_LEN,
+    SerializeError, SerializedBytes, StrictDecode, StrictDeserialize, StrictEncode,
+    StrictFileHeader, StrictFileLoad, StrictFileMeta, StrictFileSave, StrictFileSpec,
+    StrictFramedLoad, StrictFramedSave, StrictMaxLen, StrictSerialize, strict_inspect_file,
+    strict_load, strict_load_framed, strict_load_framed_any, strict_save, strict_save_framed,
+    strict_save_framed_new, strict_save_framed_to, strict_save_new, strict_save_to,
+    strict_verify_file,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -381,5 +386,397 @@ fn unix_symlink_semantics() {
             .file_type()
             .is_symlink()
     );
+    dir.assert_no_temp_files();
+}
+
+#[test]
+fn strict_save_to_and_serialize_to_path_overwrite_modes() {
+    let dir = TestDir::new("save_to");
+    let path = dir.path().join("mode.bin");
+
+    let v1 = SmallPacket { id: 100, tag: 1 };
+    let v2 = SmallPacket { id: 200, tag: 2 };
+
+    // overwrite = false creates a new file exclusively
+    v1.strict_save_to(&path, false).unwrap();
+    assert_eq!(SmallPacket::strict_load(&path).unwrap(), v1);
+
+    // overwrite = false on existing file fails with AlreadyExists and preserves original content
+    match v2.strict_serialize_to_path(&path, false) {
+        Err(SerializeError::Io(err)) => assert_eq!(err.kind(), ErrorKind::AlreadyExists),
+        other => panic!("expected AlreadyExists, got {other:?}"),
+    }
+    assert_eq!(SmallPacket::strict_load(&path).unwrap(), v1);
+    dir.assert_no_temp_files();
+
+    // overwrite = true replaces existing file atomically
+    v2.strict_serialize_to_path(&path, true).unwrap();
+    assert_eq!(SmallPacket::strict_load(&path).unwrap(), v2);
+
+    // Standalone strict_save_to honors both modes and preserves file on confinement failure
+    let standalone_path = dir.path().join("standalone_mode.bin");
+    strict_save_to::<_, 5>(&v1, &standalone_path, false).unwrap();
+    match strict_save_to::<_, 5>(&v2, &standalone_path, false) {
+        Err(SerializeError::Io(err)) => assert_eq!(err.kind(), ErrorKind::AlreadyExists),
+        other => panic!("expected AlreadyExists, got {other:?}"),
+    }
+    assert_eq!(SmallPacket::strict_load(&standalone_path).unwrap(), v1);
+
+    let oversize_blob = Blob(Confined::try_from(vec![0xABu8; 128]).unwrap());
+    assert!(matches!(
+        strict_save_to::<_, 32>(&oversize_blob, &standalone_path, true),
+        Err(SerializeError::Confinement(confined::Error::Oversize {
+            max_len: 32,
+            ..
+        }))
+    ));
+    assert_eq!(SmallPacket::strict_load(&standalone_path).unwrap(), v1);
+    strict_save_to::<_, 5>(&v2, &standalone_path, true).unwrap();
+    assert_eq!(SmallPacket::strict_load(&standalone_path).unwrap(), v2);
+    dir.assert_no_temp_files();
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(StrictEncode, StrictDecode, StrictSerialize, StrictDeserialize)]
+#[strict_type(max_len = 64)]
+struct LedgerState {
+    epoch: u64,
+    active: bool,
+    digest: [u8; 4],
+}
+
+impl StrictFileMeta for LedgerState {
+    const LIB_NAME: &'static str = "Consensus";
+    const TYPE_NAME: &'static str = "LedgerState";
+    const SEM_ID: Bytes32 = Bytes32::from_array([0x42; 32]);
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(StrictEncode, StrictDecode, StrictSerialize, StrictDeserialize)]
+#[strict_type(max_len = 64)]
+struct OtherState {
+    epoch: u64,
+    active: bool,
+    digest: [u8; 4],
+}
+
+impl StrictFileMeta for OtherState {
+    const LIB_NAME: &'static str = "Consensus";
+    const TYPE_NAME: &'static str = "OtherState";
+    const SEM_ID: Bytes32 = Bytes32::from_array([0x42; 32]);
+}
+
+#[test]
+fn header_wire_layout_and_name_validation() {
+    assert_eq!(STRICT_FILE_HEADER_LEN, 128);
+    assert_eq!(STRICT_FILE_NAME_LEN, 26);
+    assert_eq!(STRICT_FILE_MAGIC, *b"SE\0\0");
+
+    // Exact 26-byte boundary succeeds; 27 bytes fails
+    let max_name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    assert_eq!(max_name.len(), 26);
+    let encoded_max = StrictFileHeader::encode_name(max_name).unwrap();
+    assert_eq!(
+        StrictFileHeader::decode_name(&encoded_max).unwrap(),
+        max_name
+    );
+
+    let too_long = "ABCDEFGHIJKLMNOPQRSTUVWXYZa";
+    assert_eq!(
+        StrictFileHeader::encode_name(too_long),
+        Err(HeaderNameError::TooLong { len: 27 })
+    );
+    assert_eq!(
+        StrictFileSpec::try_named(too_long, "Ok"),
+        Err((HeaderNameField::LibName, HeaderNameError::TooLong {
+            len: 27
+        }))
+    );
+    assert_eq!(
+        StrictFileSpec::try_named("Ok", "bad\nname"),
+        Err((
+            HeaderNameField::TypeName,
+            HeaderNameError::InvalidAsciiByte {
+                index: 3,
+                byte: b'\n'
+            }
+        ))
+    );
+
+    // Embedded NUL followed by non-zero trailing byte is rejected
+    let mut dirty = [0u8; 26];
+    dirty[0..3].copy_from_slice(b"Foo");
+    dirty[10] = b'X';
+    assert_eq!(
+        StrictFileHeader::decode_name(&dirty),
+        Err(HeaderNameError::TrailingNonZero {
+            index: 10,
+            byte: b'X'
+        })
+    );
+
+    // 128-byte StrictEncode / StrictDecode layout matches to_bytes / from_bytes exactly
+    let spec =
+        StrictFileSpec::named("MyLib", "MyType").with_sem_id(Bytes32::from_array([0x77; 32]));
+    let payload = [0xDE, 0xAD, 0xBE, 0xEF];
+    let hdr = StrictFileHeader::new(&spec, 4096, &payload);
+    assert!(hdr.verify_checksum(&payload));
+    assert!(!hdr.verify_checksum(&[0xDE, 0xAD, 0xBE, 0x00]));
+
+    let bytes = hdr.to_bytes();
+    assert_eq!(&bytes[0..4], b"SE\0\0");
+    assert_eq!(&bytes[4..12], &4096u64.to_le_bytes());
+    assert_eq!(&bytes[12..17], b"MyLib");
+    assert_eq!(&bytes[17..38], &[0u8; 21]);
+    assert_eq!(&bytes[38..44], b"MyType");
+    assert_eq!(&bytes[44..64], &[0u8; 20]);
+    assert_eq!(&bytes[64..96], &[0x77u8; 32]);
+    assert_eq!(&bytes[96..128], hdr.checksum.as_slice());
+
+    let serialized = hdr.to_strict_serialized().unwrap();
+    assert_eq!(serialized.as_slice(), &bytes[..]);
+    let decoded = StrictFileHeader::from_strict_serialized(serialized).unwrap();
+    assert_eq!(decoded, hdr);
+    assert_eq!(StrictFileHeader::from_bytes(&bytes), hdr);
+}
+
+#[test]
+fn framed_roundtrip_exclusivity_and_metadata_verification() {
+    let dir = TestDir::new("framed");
+    let path = dir.path().join("state.se");
+
+    let state = LedgerState {
+        epoch: 99,
+        active: true,
+        digest: [0xCA, 0xFE, 0xBA, 0xBE],
+    };
+
+    let hdr = state.strict_save_framed_new(&path).unwrap();
+    assert_eq!(hdr.magic, STRICT_FILE_MAGIC);
+    assert_eq!(hdr.max_len, 64);
+    assert_eq!(hdr.lib_name_str().unwrap(), "Consensus");
+    assert_eq!(hdr.type_name_str().unwrap(), "LedgerState");
+    assert_eq!(hdr.sem_id, Bytes32::from_array([0x42; 32]));
+
+    // On-disk size is 128-byte header + 13-byte payload = 141 bytes
+    assert_eq!(fs::metadata(&path).unwrap().len(), 128 + 13);
+
+    // Exclusive creation rejects existing target on both save_framed_new and save_framed_to(false)
+    let state2 = LedgerState {
+        epoch: 100,
+        active: false,
+        digest: [1, 2, 3, 4],
+    };
+    match state2.strict_save_framed_new(&path) {
+        Err(SerializeError::Io(err)) => assert_eq!(err.kind(), ErrorKind::AlreadyExists),
+        other => panic!("expected AlreadyExists, got {other:?}"),
+    }
+    match state2.strict_save_framed_to(&path, false) {
+        Err(SerializeError::Io(err)) => assert_eq!(err.kind(), ErrorKind::AlreadyExists),
+        other => panic!("expected AlreadyExists, got {other:?}"),
+    }
+    assert_eq!(LedgerState::strict_load_framed(&path).unwrap(), state);
+
+    // Header inspection and type-erased full-file verification succeed
+    assert_eq!(strict_inspect_file(&path).unwrap(), hdr);
+    assert_eq!(strict_verify_file::<64>(&path).unwrap(), hdr);
+    assert_eq!(
+        strict_load_framed_any::<LedgerState, 128>(&path).unwrap(),
+        (hdr, state.clone())
+    );
+
+    // Mismatched type_name, lib_name, sem_id, and tighter reader MAX are rejected
+    assert!(matches!(
+        OtherState::strict_load_framed(&path),
+        Err(FramedLoadError::TypeNameMismatch { .. })
+    ));
+    let wrong_lib = StrictFileSpec::named("WrongLib", "LedgerState")
+        .with_sem_id(Bytes32::from_array([0x42; 32]));
+    assert!(matches!(
+        strict_load_framed::<LedgerState, 64>(&wrong_lib, &path),
+        Err(FramedLoadError::LibNameMismatch { .. })
+    ));
+    let wrong_sem = StrictFileSpec::named("Consensus", "LedgerState")
+        .with_sem_id(Bytes32::from_array([0x99; 32]));
+    assert!(matches!(
+        strict_load_framed::<LedgerState, 64>(&wrong_sem, &path),
+        Err(FramedLoadError::SemIdMismatch { .. })
+    ));
+    assert_eq!(
+        strict_verify_file::<32>(&path),
+        Err(FramedLoadError::MaxLenExceeded {
+            header_max_len: 64,
+            max_len: 32,
+        })
+    );
+
+    // Overwrite mode updates file atomically; failing confinement preserves existing framed file
+    let updated_hdr = state2.strict_save_framed_to(&path, true).unwrap();
+    assert_ne!(updated_hdr.checksum, hdr.checksum);
+    assert_eq!(
+        LedgerState::strict_load_framed_with_header(&path).unwrap(),
+        (updated_hdr, state2.clone())
+    );
+
+    let oversize_blob = Blob(Confined::try_from(vec![0x55u8; 200]).unwrap());
+    assert!(matches!(
+        strict_save_framed::<_, 64>(&oversize_blob, &StrictFileSpec::untyped(), &path),
+        Err(SerializeError::Confinement(confined::Error::Oversize {
+            max_len: 64,
+            ..
+        }))
+    ));
+    assert_eq!(LedgerState::strict_load_framed(&path).unwrap(), state2);
+    dir.assert_no_temp_files();
+}
+
+#[test]
+fn framed_corruption_magic_confinement_and_standalone_errors() {
+    let dir = TestDir::new("framed_errors");
+
+    // Short non-strict file (< 128 bytes) with wrong magic immediately reports BadMagic
+    let text_path = dir.path().join("not_strict.txt");
+    fs::write(&text_path, b"json{}").unwrap();
+    assert_eq!(
+        strict_inspect_file(&text_path),
+        Err(FramedLoadError::BadMagic {
+            expected: STRICT_FILE_MAGIC,
+            found: *b"json",
+        })
+    );
+
+    // Valid magic but truncated header (< 128 bytes) reports UnexpectedEof
+    let trunc_hdr_path = dir.path().join("trunc_hdr.se");
+    fs::write(&trunc_hdr_path, b"SE\0\0short").unwrap();
+    match strict_inspect_file(&trunc_hdr_path) {
+        Err(FramedLoadError::Deserialize(DeserializeError::Decode(DecodeError::Io(err)))) => {
+            assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        }
+        other => panic!("expected UnexpectedEof, got {other:?}"),
+    }
+
+    // Bit-flip in payload integer field is caught by SHA-256 ChecksumMismatch
+    let state_path = dir.path().join("corrupt_int.se");
+    let state = LedgerState {
+        epoch: 7,
+        active: true,
+        digest: [0x10, 0x20, 0x30, 0x40],
+    };
+    state.strict_save_framed(&state_path).unwrap();
+    {
+        let mut raw = fs::read(&state_path).unwrap();
+        // Flip lowest bit of `epoch` (first byte of payload at offset 128)
+        raw[128] ^= 0x01;
+        fs::write(&state_path, &raw).unwrap();
+    }
+    assert!(matches!(
+        LedgerState::strict_load_framed(&state_path),
+        Err(FramedLoadError::ChecksumMismatch { .. })
+    ));
+    assert!(matches!(
+        strict_verify_file::<64>(&state_path),
+        Err(FramedLoadError::ChecksumMismatch { .. })
+    ));
+
+    // Bit-flip in `bool` byte (`0x01` -> `0x05`) mid-payload is surfaced as ChecksumMismatch
+    // rather than a misleading InvalidBool decode error
+    let bool_corrupt_path = dir.path().join("corrupt_bool.se");
+    state.strict_save_framed(&bool_corrupt_path).unwrap();
+    {
+        let mut raw = fs::read(&bool_corrupt_path).unwrap();
+        // `active: bool` is at payload offset 8 -> file offset 136
+        assert_eq!(raw[136], 1);
+        raw[136] = 5;
+        fs::write(&bool_corrupt_path, &raw).unwrap();
+    }
+    assert!(matches!(
+        LedgerState::strict_load_framed(&bool_corrupt_path),
+        Err(FramedLoadError::ChecksumMismatch { .. })
+    ));
+
+    // Bit-flip in header metadata (`lib_name`) is also caught by SHA-256 ChecksumMismatch on
+    // type-erased verify / load_framed_any
+    let hdr_corrupt_path = dir.path().join("corrupt_hdr.se");
+    state.strict_save_framed(&hdr_corrupt_path).unwrap();
+    {
+        let mut raw = fs::read(&hdr_corrupt_path).unwrap();
+        raw[12] = b'X';
+        fs::write(&hdr_corrupt_path, &raw).unwrap();
+    }
+    assert!(matches!(
+        strict_verify_file::<64>(&hdr_corrupt_path),
+        Err(FramedLoadError::ChecksumMismatch { .. })
+    ));
+    assert!(matches!(
+        strict_load_framed_any::<LedgerState, 64>(&hdr_corrupt_path),
+        Err(FramedLoadError::ChecksumMismatch { .. })
+    ));
+
+    // Corrupt non-ASCII byte in header name slot fails with InvalidHeaderName
+    {
+        let mut raw = fs::read(&hdr_corrupt_path).unwrap();
+        raw[12] = 0xFF;
+        fs::write(&hdr_corrupt_path, &raw).unwrap();
+    }
+    assert_eq!(
+        strict_inspect_file(&hdr_corrupt_path),
+        Err(FramedLoadError::InvalidHeaderName {
+            field: HeaderNameField::LibName,
+            error: HeaderNameError::InvalidAsciiByte {
+                index: 0,
+                byte: 0xFF,
+            },
+        })
+    );
+
+    // Truncated payload after valid 128-byte header fails with ChecksumMismatch
+    let trunc_payload_path = dir.path().join("trunc_payload.se");
+    state.strict_save_framed(&trunc_payload_path).unwrap();
+    {
+        let raw = fs::read(&trunc_payload_path).unwrap();
+        fs::write(&trunc_payload_path, &raw[..132]).unwrap();
+    }
+    assert!(matches!(
+        LedgerState::strict_load_framed(&trunc_payload_path),
+        Err(FramedLoadError::ChecksumMismatch { .. })
+    ));
+
+    // Validly checksummed framed file whose payload has trailing bytes for a smaller type reports
+    // DataNotEntirelyConsumed, while tighter header.max_len enforces Oversize even when reader MAX
+    // is larger
+    let standalone_path = dir.path().join("standalone.se");
+    let custom_spec = StrictFileSpec::named("Raw", "Bytes8").with_magic(*b"SF01");
+    let saved_hdr =
+        strict_save_framed_new::<_, 8>(&[1u8; 8], &custom_spec, &standalone_path).unwrap();
+    match strict_save_framed_to::<_, 8>(&[2u8; 8], &custom_spec, &standalone_path, false) {
+        Err(SerializeError::Io(err)) => assert_eq!(err.kind(), ErrorKind::AlreadyExists),
+        other => panic!("expected AlreadyExists, got {other:?}"),
+    }
+    assert_eq!(
+        strict_load_framed::<[u8; 8], 16>(&custom_spec, &standalone_path).unwrap(),
+        (saved_hdr, [1u8; 8])
+    );
+    assert_eq!(
+        strict_load_framed::<[u8; 4], 16>(&custom_spec, &standalone_path),
+        Err(FramedLoadError::Deserialize(
+            DeserializeError::DataNotEntirelyConsumed
+        ))
+    );
+
+    // Appending bytes past header.max_len (8) triggers Oversize { max_len: 8 } even when reader
+    // MAX is 1024
+    {
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&standalone_path)
+            .unwrap();
+        f.write_all(&[0xAA; 16]).unwrap();
+    }
+    assert!(matches!(
+        strict_load_framed::<Blob, 1024>(&custom_spec, &standalone_path),
+        Err(FramedLoadError::Deserialize(DeserializeError::Decode(
+            DecodeError::Confinement(confined::Error::Oversize { max_len: 8, .. })
+        )))
+    ));
     dir.assert_no_temp_files();
 }
