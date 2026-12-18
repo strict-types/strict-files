@@ -26,11 +26,12 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use amplify::confined::{self, Confined};
-use strict_encoding::{
-    DecodeError, DeserializeError, ErrorKind, IoError, ReadRaw, SerializeError, StrictDecode,
-    StrictDeserialize, StrictEncode, StrictSerialize, WriteRaw,
+use strict_encoding::{ErrorKind, ReadRaw, WriteRaw};
+use strict_files::{
+    DecodeError, DeserializeError, IoError, MaxLen, SerializeError, SerializedBytes, StrictDecode,
+    StrictDeserialize, StrictEncode, StrictFileLoad, StrictFileSave, StrictMaxLen, StrictSerialize,
+    strict_load, strict_save, strict_save_new,
 };
-use strict_files::{StrictFileLoad, StrictFileSave, strict_load, strict_save, strict_save_new};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -82,21 +83,23 @@ impl StrictDecode for Blob {
     }
 }
 
-impl StrictSerialize for Blob {}
+impl StrictSerialize for Blob {
+    type MaxLen = MaxLen<2048>;
+}
 impl StrictDeserialize for Blob {}
-impl StrictFileSave<2048> for Blob {}
-impl StrictFileLoad<2048> for Blob {}
 
-#[derive(Clone, PartialEq, Eq, Debug, StrictEncode, StrictDecode)]
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(StrictEncode, StrictDecode, StrictSerialize, StrictDeserialize)]
+#[strict_encoding(max_len = 64)]
+struct TightBlob(Confined<Vec<u8>, 0, 1024>);
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(StrictEncode, StrictDecode, StrictSerialize, StrictDeserialize)]
+#[strict_type(max_len = 5)]
 struct SmallPacket {
     id: u32,
     tag: u8,
 }
-
-impl StrictSerialize for SmallPacket {}
-impl StrictDeserialize for SmallPacket {}
-impl StrictFileSave<5> for SmallPacket {}
-impl StrictFileLoad<5> for SmallPacket {}
 
 #[test]
 fn trait_level_bound_roundtrip_and_atomic_overwrite_safety() {
@@ -113,8 +116,20 @@ fn trait_level_bound_roundtrip_and_atomic_overwrite_safety() {
     updated.strict_serialize_to_file(&path).unwrap();
     assert_eq!(Blob::strict_deserialize_from_file(&path).unwrap(), updated);
 
-    // Failing atomic serialization (MAX = 64 < 258 bytes) leaves existing file intact and cleans
-    // up temporary sibling files
+    // Trait-level MaxLen (64 < 258 bytes) leaves existing file intact and cleans up temp files
+    assert_eq!(<TightBlob as StrictSerialize>::MaxLen::MAX_LEN, 64);
+    let tight_oversize = TightBlob(Confined::try_from(vec![0x33u8; 256]).unwrap());
+    assert!(matches!(
+        tight_oversize.strict_save(&path),
+        Err(SerializeError::Confinement(confined::Error::Oversize {
+            max_len: 64,
+            ..
+        }))
+    ));
+    assert_eq!(Blob::strict_load(&path).unwrap(), updated);
+    dir.assert_no_temp_files();
+
+    // Failing standalone atomic serialization (MAX = 64 < 258 bytes) also preserves existing file
     assert!(matches!(
         strict_save::<_, 64>(&updated, &path),
         Err(SerializeError::Confinement(confined::Error::Oversize {
@@ -160,8 +175,20 @@ fn strict_save_new_enforces_exclusivity_and_confinement_cleanup() {
     assert_eq!(SmallPacket::strict_load(&path).unwrap(), pkt);
     dir.assert_no_temp_files();
 
-    // Failing confinement on strict_save_new leaves neither target file nor temp files
+    // Failing trait-level and standalone confinement on strict_save_new leaves neither target file
+    // nor temp files
     let oversize_path = dir.path().join("never_created.bin");
+    let tight = TightBlob(Confined::try_from(vec![0xAAu8; 128]).unwrap());
+    assert!(matches!(
+        tight.strict_save_new(&oversize_path),
+        Err(SerializeError::Confinement(confined::Error::Oversize {
+            max_len: 64,
+            ..
+        }))
+    ));
+    assert!(!oversize_path.exists());
+    dir.assert_no_temp_files();
+
     let blob = Blob(Confined::try_from(vec![0xAAu8; 128]).unwrap());
     assert!(matches!(
         strict_save_new::<_, 32>(&blob, &oversize_path),
@@ -197,10 +224,16 @@ fn oversize_truncated_and_missing_files_fail_cleanly() {
         other => panic!("expected UnexpectedEof, got {other:?}"),
     }
 
-    // Payload exceeding load MAX fails with Confinement(Oversize)
+    // Payload exceeding trait MaxLen or standalone MAX fails with Confinement(Oversize)
     let big_path = dir.path().join("oversize.bin");
     let big = Blob(Confined::try_from(vec![0x55u8; 300]).unwrap());
     big.strict_save(&big_path).unwrap();
+    assert!(matches!(
+        TightBlob::strict_load(&big_path),
+        Err(DeserializeError::Decode(DecodeError::Confinement(
+            confined::Error::Oversize { max_len: 64, .. }
+        )))
+    ));
     assert!(matches!(
         strict_load::<Blob, 64>(&big_path),
         Err(DeserializeError::Decode(DecodeError::Confinement(
@@ -274,15 +307,17 @@ fn invalid_paths_long_filenames_and_separate_save_load_impls() {
     pkt.strict_save_new(&bare_name).unwrap();
     assert_eq!(SmallPacket::strict_load(&bare_name).unwrap(), pkt);
 
-    // Encode-only borrowed view and decode-only owned record work independently
+    // Encode-only borrowed view (StrictSerialize) and decode-only owned record (StrictDecode) work
+    // independently, as do primitive types via standalone functions
     struct BorrowedView<'a>(&'a [u8; 4]);
     impl StrictEncode for BorrowedView<'_> {
         fn strict_encode<W: WriteRaw>(&self, writer: W) -> Result<W, IoError> {
             self.0.strict_encode(writer)
         }
     }
-    impl StrictSerialize for BorrowedView<'_> {}
-    impl StrictFileSave<4> for BorrowedView<'_> {}
+    impl StrictSerialize for BorrowedView<'_> {
+        type MaxLen = MaxLen<4>;
+    }
 
     #[derive(PartialEq, Eq, Debug)]
     struct OwnedBytes([u8; 4]);
@@ -291,17 +326,21 @@ fn invalid_paths_long_filenames_and_separate_save_load_impls() {
             <[u8; 4]>::strict_decode(reader).map(Self)
         }
     }
-    impl StrictDeserialize for OwnedBytes {}
-    impl StrictFileLoad<4> for OwnedBytes {}
 
     let split_path = dir.path().join("split.bin");
     BorrowedView(&[1, 2, 3, 4])
         .strict_save(&split_path)
         .unwrap();
     assert_eq!(
-        OwnedBytes::strict_load(&split_path).unwrap(),
+        strict_load::<OwnedBytes, 4>(&split_path).unwrap(),
         OwnedBytes([1, 2, 3, 4])
     );
+
+    let raw_pkt: SerializedBytes<SmallPacket> = pkt.to_strict_serialized().unwrap();
+    assert_eq!(raw_pkt.len(), 5);
+    let prim_path = dir.path().join("prim.bin");
+    strict_save::<_, 4>(&[9u8, 8, 7, 6], &prim_path).unwrap();
+    assert_eq!(strict_load::<[u8; 4], 4>(&prim_path).unwrap(), [9, 8, 7, 6]);
 }
 
 #[cfg(unix)]

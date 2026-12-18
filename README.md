@@ -13,9 +13,9 @@
 Deterministic and confined atomic file persistence for [strict-encoded](https://github.com/strict-types/strict-encoding)
 data structures and [strict types](https://strict-types.org).
 
-This crate forbids `unsafe` code and enforces static maximum byte-size confinement (`const MAX:
-usize`) at the trait level, atomic write-sync-rename durability, and strict trailing-byte rejection
-when reading persisted files.
+This crate forbids `unsafe` code and enforces static maximum byte-size confinement
+(`StrictSerialize::MaxLen`) at the trait level, atomic write-sync-rename durability, and strict
+trailing-byte rejection when reading persisted files.
 
 The development of the library is performed by [UBIDECO Labs](https://ubideco.org),
 a part of [InDCS](https://indcs.org).
@@ -33,35 +33,34 @@ Add `strict_files` to the `[dependencies]` section of your `Cargo.toml`:
 strict_files = "0.1"
 ```
 
-Implement `StrictFileSave<MAX>` and `StrictFileLoad<MAX>` once per persistent domain type so call
+`StrictFileSave` and `StrictFileLoad` are automatically implemented for all types implementing
+`StrictSerialize` and `StrictDeserialize`, enforcing `<Self as StrictSerialize>::MaxLen` so call
 sites never repeat or mismatch maximum file size bounds:
 
 ```rust
 use strict_encoding::{StrictDecode, StrictDeserialize, StrictEncode, StrictSerialize};
 use strict_files::{StrictFileLoad, StrictFileSave};
 
-#[derive(Clone, PartialEq, Eq, Debug, StrictEncode, StrictDecode)]
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(StrictEncode, StrictDecode, StrictSerialize, StrictDeserialize)]
+#[strict_type(max_len = 4096)]
 struct StateSnapshot {
     epoch: u64,
     checksum: [u8; 32],
 }
-
-impl StrictSerialize for StateSnapshot {}
-impl StrictDeserialize for StateSnapshot {}
-impl StrictFileSave<4096> for StateSnapshot {}
-impl StrictFileLoad<4096> for StateSnapshot {}
 ```
 
 - `StrictFileSave::strict_save` (and alias `strict_serialize_to_file`) writes to a sibling temporary
   file in the target directory, flushes and `sync_all`s the contents, and atomically renames it over
-  the destination path. Any existing file remains untouched if serialization or `MAX` confinement
+  the destination path. Any existing file remains untouched if serialization or `MaxLen` confinement
   fails.
 - `StrictFileSave::strict_save_new` atomically persists to a brand-new path, failing with
   `ErrorKind::AlreadyExists` instead of overwriting an existing file.
-- `StrictFileLoad::strict_load` (and alias `strict_deserialize_from_file`) deserializes within `MAX`
-  bytes and rejects trailing unconsumed bytes with `DeserializeError::DataNotEntirelyConsumed`.
-- Standalone `strict_save`, `strict_save_new`, and `strict_load` functions provide the same
-  guarantees for foreign or ad-hoc types.
+- `StrictFileLoad::strict_load` (and alias `strict_deserialize_from_file`) deserializes within
+  `StrictSerialize::MaxLen` bytes and rejects trailing unconsumed bytes with
+  `DeserializeError::DataNotEntirelyConsumed`.
+- Standalone `strict_save`, `strict_save_new`, and `strict_load` functions accept an explicit
+  `const MAX: usize` bound for ad-hoc or foreign `StrictEncode` / `StrictDecode` types.
 
 ### Feature flags
 

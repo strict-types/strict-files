@@ -37,11 +37,13 @@
 //! `strict_files` provides atomic file saving and bounded file loading built on top of
 //! [`strict_encoding`]:
 //!
-//! - [`StrictFileSave<MAX>`] and [`StrictFileLoad<MAX>`]: traits fixing the maximum serialized file
-//!   byte bound `MAX` once at the type's implementation site so call sites never repeat or mismatch
-//!   size bounds.
-//! - [`strict_save`], [`strict_save_new`], and [`strict_load`]: standalone functions for ad-hoc or
-//!   foreign types implementing [`StrictSerialize`] / [`StrictDeserialize`].
+//! - [`StrictFileSave`] and [`StrictFileLoad`]: extension traits automatically implemented for all
+//!   types implementing [`StrictSerialize`] and [`StrictDeserialize`], enforcing the type's
+//!   [`StrictSerialize::MaxLen`] bound on every file save and load without repeating or mismatching
+//!   size limits at call sites.
+//! - [`strict_save`], [`strict_save_new`], and [`strict_load`]: standalone functions accepting an
+//!   explicit `const MAX: usize` bound for ad-hoc or foreign types implementing [`StrictEncode`] /
+//!   [`StrictDecode`].
 //!
 //! # Example
 //!
@@ -49,16 +51,13 @@
 //! use strict_encoding::{StrictDecode, StrictDeserialize, StrictEncode, StrictSerialize};
 //! use strict_files::{StrictFileLoad, StrictFileSave};
 //!
-//! #[derive(Clone, PartialEq, Eq, Debug, StrictEncode, StrictDecode)]
+//! #[derive(Clone, PartialEq, Eq, Debug)]
+//! #[derive(StrictEncode, StrictDecode, StrictSerialize, StrictDeserialize)]
+//! #[strict_type(max_len = 64)]
 //! struct Record {
 //!     version: u16,
 //!     payload: [u8; 4],
 //! }
-//!
-//! impl StrictSerialize for Record {}
-//! impl StrictDeserialize for Record {}
-//! impl StrictFileSave<64> for Record {}
-//! impl StrictFileLoad<64> for Record {}
 //!
 //! let path =
 //!     std::env::temp_dir().join(format!("strict_files_doctest_{}.bin", std::process::id()));
@@ -85,8 +84,8 @@ use std::path::{Path, PathBuf};
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use strict_encoding::derive;
 pub use strict_encoding::{
-    DecodeError, DeserializeError, IoError, SerializeError, StrictDecode, StrictDeserialize,
-    StrictEncode, StrictSerialize,
+    DecodeError, DeserializeError, IoError, MaxLen, SerializeError, SerializedBytes, StrictDecode,
+    StrictDeserialize, StrictEncode, StrictMaxLen, StrictSerialize,
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -153,12 +152,13 @@ fn prepare_target_path(path: &Path) -> io::Result<(&Path, String)> {
     Ok((parent, stem.to_owned()))
 }
 
-fn write_temp_sibling<T, const MAX: usize>(
+fn write_temp_sibling<T, M>(
     value: &T,
     path: &Path,
 ) -> Result<(PathBuf, TempFileGuard), SerializeError>
 where
-    T: StrictSerialize + ?Sized,
+    T: StrictEncode + ?Sized,
+    M: StrictMaxLen,
 {
     let (parent, stem) = prepare_target_path(path)?;
     let pid = std::process::id();
@@ -179,7 +179,7 @@ where
 
     let guard = TempFileGuard::armed(tmp_path.clone());
     let mut writer = io::BufWriter::new(file);
-    value.strict_serialize::<MAX>(&mut writer)?;
+    M::serialize_stream(value, &mut writer)?;
     writer.flush()?;
     let file = writer.into_inner().map_err(|e| e.into_error())?;
     file.sync_all()?;
@@ -202,47 +202,26 @@ fn copy_temp_to_new(tmp_path: &Path, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Atomically serializes `value` to a file at `path`, enforcing a `MAX`-byte limit.
-///
-/// Writes to a sibling temporary file in the same directory, flushes and `sync_all`s the file
-/// contents, and atomically renames it over `path`. If serialization or confinement fails
-/// mid-stream, any existing file at `path` remains untouched and the temporary file is removed.
-///
-/// Note that atomic `rename` replaces a symlink at `path` rather than writing through it; use
-/// [`StrictSerialize::strict_serialize`] directly when writing to pipes, device nodes, or
-/// non-regular streams.
-pub fn strict_save<T, const MAX: usize>(
-    value: &T,
-    path: impl AsRef<Path>,
-) -> Result<(), SerializeError>
+fn save_bounded<T, M>(value: &T, path: &Path) -> Result<(), SerializeError>
 where
-    T: StrictSerialize + ?Sized,
+    T: StrictEncode + ?Sized,
+    M: StrictMaxLen,
 {
-    let path = path.as_ref();
-    let (tmp_path, mut guard) = write_temp_sibling::<T, MAX>(value, path)?;
+    let (tmp_path, mut guard) = write_temp_sibling::<T, M>(value, path)?;
     fs::rename(&tmp_path, path)?;
     guard.disarm();
     Ok(())
 }
 
-/// Atomically serializes `value` to a newly created file at `path`, enforcing a `MAX`-byte limit
-/// and failing with [`std::io::ErrorKind::AlreadyExists`] if `path` already exists.
-///
-/// Serializes and `sync_all`s a sibling temporary file before linking it at `path`, ensuring
-/// concurrent readers never observe partial data and failed serializations never leave an empty or
-/// truncated file at `path`.
-pub fn strict_save_new<T, const MAX: usize>(
-    value: &T,
-    path: impl AsRef<Path>,
-) -> Result<(), SerializeError>
+fn save_new_bounded<T, M>(value: &T, path: &Path) -> Result<(), SerializeError>
 where
-    T: StrictSerialize + ?Sized,
+    T: StrictEncode + ?Sized,
+    M: StrictMaxLen,
 {
-    let path = path.as_ref();
     if fs::symlink_metadata(path).is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
     }
-    let (tmp_path, _guard) = write_temp_sibling::<T, MAX>(value, path)?;
+    let (tmp_path, _guard) = write_temp_sibling::<T, M>(value, path)?;
     match fs::hard_link(&tmp_path, path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::Unsupported => {
@@ -253,37 +232,81 @@ where
     }
 }
 
-/// Deserializes `T` from the file at `path` within `MAX` bytes, verifying the file reaches EOF
+fn load_bounded<T, M>(path: &Path) -> Result<T, DeserializeError>
+where
+    T: StrictDecode,
+    M: StrictMaxLen,
+{
+    let file = fs::File::open(path)?;
+    let reader = io::BufReader::new(file);
+    M::deserialize_stream(reader)
+}
+
+/// Atomically encodes `value` to a file at `path`, enforcing a `MAX`-byte limit.
+///
+/// Writes to a sibling temporary file in the same directory, flushes and `sync_all`s the file
+/// contents, and atomically renames it over `path`. If encoding or confinement fails mid-stream,
+/// any existing file at `path` remains untouched and the temporary file is removed.
+///
+/// Note that atomic `rename` replaces a symlink at `path` rather than writing through it; use
+/// [`StrictSerialize::strict_serialize`] directly when writing to pipes, device nodes, or
+/// non-regular streams.
+pub fn strict_save<T, const MAX: usize>(
+    value: &T,
+    path: impl AsRef<Path>,
+) -> Result<(), SerializeError>
+where
+    T: StrictEncode + ?Sized,
+{
+    save_bounded::<T, MaxLen<MAX>>(value, path.as_ref())
+}
+
+/// Atomically encodes `value` to a newly created file at `path`, enforcing a `MAX`-byte limit and
+/// failing with [`std::io::ErrorKind::AlreadyExists`] if `path` already exists.
+///
+/// Encodes and `sync_all`s a sibling temporary file before linking it at `path`, ensuring
+/// concurrent readers never observe partial data and failed encodings never leave an empty or
+/// truncated file at `path`.
+pub fn strict_save_new<T, const MAX: usize>(
+    value: &T,
+    path: impl AsRef<Path>,
+) -> Result<(), SerializeError>
+where
+    T: StrictEncode + ?Sized,
+{
+    save_new_bounded::<T, MaxLen<MAX>>(value, path.as_ref())
+}
+
+/// Decodes `T` from the file at `path` within `MAX` bytes, verifying the file reaches EOF
 /// immediately after the decoded value.
 ///
 /// Returns [`DeserializeError::DataNotEntirelyConsumed`] if trailing bytes remain in the file.
 pub fn strict_load<T, const MAX: usize>(path: impl AsRef<Path>) -> Result<T, DeserializeError>
-where T: StrictDeserialize {
-    let file = fs::File::open(path)?;
-    let reader = io::BufReader::new(file);
-    T::strict_deserialize::<MAX>(reader)
+where T: StrictDecode {
+    load_bounded::<T, MaxLen<MAX>>(path.as_ref())
 }
 
-/// Confined atomic file serialization for types with a fixed maximum wire byte size `MAX`.
+/// Confined atomic file serialization bounded by [`StrictSerialize::MaxLen`].
 ///
-/// Declaring `MAX` at the trait implementation site ensures every save call on `Self` enforces the
-/// same upper byte bound without repeating turbofish parameters at call sites.
-pub trait StrictFileSave<const MAX: usize>: StrictSerialize {
-    /// Atomically serializes `self` to a file at `path`, enforcing the trait's `MAX`-byte limit.
+/// Blanket-implemented for every [`StrictSerialize`] type so every file save automatically enforces
+/// `<Self as StrictSerialize>::MaxLen` without repeating turbofish parameters at call sites.
+pub trait StrictFileSave: StrictSerialize {
+    /// Atomically serializes `self` to a file at `path`, enforcing [`StrictSerialize::MaxLen`].
     ///
     /// Writes to a sibling temporary file in the target directory, flushes and `sync_all`s the
     /// contents, and atomically renames it over `path`. Any existing file at `path` remains intact
     /// if serialization or confinement fails.
     #[inline]
     fn strict_save(&self, path: impl AsRef<Path>) -> Result<(), SerializeError> {
-        strict_save::<Self, MAX>(self, path)
+        save_bounded::<Self, Self::MaxLen>(self, path.as_ref())
     }
 
-    /// Atomically serializes `self` to a newly created file at `path` within `MAX` bytes, failing
-    /// with [`std::io::ErrorKind::AlreadyExists`] if `path` already exists.
+    /// Atomically serializes `self` to a newly created file at `path` within
+    /// [`StrictSerialize::MaxLen`], failing with [`std::io::ErrorKind::AlreadyExists`] if `path`
+    /// already exists.
     #[inline]
     fn strict_save_new(&self, path: impl AsRef<Path>) -> Result<(), SerializeError> {
-        strict_save_new::<Self, MAX>(self, path)
+        save_new_bounded::<Self, Self::MaxLen>(self, path.as_ref())
     }
 
     /// Atomically serializes `self` to a file at `path` (alias for
@@ -294,16 +317,19 @@ pub trait StrictFileSave<const MAX: usize>: StrictSerialize {
     }
 }
 
-/// Confined file deserialization for types with a fixed maximum wire byte size `MAX`.
+impl<T: StrictSerialize + ?Sized> StrictFileSave for T {}
+
+/// Confined file deserialization bounded by [`StrictSerialize::MaxLen`].
 ///
-/// Declaring `MAX` at the trait implementation site ensures every load of `Self` enforces the same
-/// upper byte bound and trailing-byte check without repeating turbofish parameters at call sites.
-pub trait StrictFileLoad<const MAX: usize>: StrictDeserialize {
-    /// Deserializes `Self` from the file at `path` within `MAX` bytes, rejecting trailing bytes
-    /// with [`DeserializeError::DataNotEntirelyConsumed`].
+/// Blanket-implemented for every [`StrictDeserialize`] type so every file load automatically
+/// enforces `<Self as StrictSerialize>::MaxLen` and trailing-byte rejection without repeating
+/// turbofish parameters at call sites.
+pub trait StrictFileLoad: StrictDeserialize {
+    /// Deserializes `Self` from the file at `path` within [`StrictSerialize::MaxLen`], rejecting
+    /// trailing bytes with [`DeserializeError::DataNotEntirelyConsumed`].
     #[inline]
     fn strict_load(path: impl AsRef<Path>) -> Result<Self, DeserializeError> {
-        strict_load::<Self, MAX>(path)
+        load_bounded::<Self, Self::MaxLen>(path.as_ref())
     }
 
     /// Deserializes `Self` from the file at `path` (alias for [`StrictFileLoad::strict_load`]).
@@ -312,3 +338,5 @@ pub trait StrictFileLoad<const MAX: usize>: StrictDeserialize {
         Self::strict_load(path)
     }
 }
+
+impl<T: StrictDeserialize> StrictFileLoad for T {}
