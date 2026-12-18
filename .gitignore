@@ -1,0 +1,12 @@
+/target/
+**/target/
+**/*.rs.bk
+**/*.profraw
+**/*.profdata
+/coverage/
+lcov.info
+.idea/
+.junie/
+.DS_Store
+*.swp
+/dep_test
